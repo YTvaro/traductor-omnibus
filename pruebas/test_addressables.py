@@ -164,6 +164,78 @@ def test_catalogo_binario_avisa(servidor, juego):
     assert traducido() and "no sabe ajustarlo" in out, out[-2000:]
 
 
+# ---------- N-29: catalog.bin (Addressables 2)
+HUELLA, OTRA = "0a" * 16, "bc" * 16
+
+
+def catalogo_bin(fichas):
+    """Las fichas como las escribe AssetBundleRequestOptionsSerializationAdapter: huella, opciones y cinco enteros."""
+    raw = bytearray(struct.pack("<Ii", 0x0de38942, 2) + b"\0" * 28 + b"xyz")      # las fichas no van alineadas
+    for huella, crc, tam in fichas:
+        h = len(raw)
+        raw += bytes.fromhex(huella)
+        op = len(raw)
+        raw += struct.pack("<hBBI", 0, 32, 0, 21)
+        raw += struct.pack("<5I", h, 0x40000009, crc, tam, op)
+    return bytes(raw)
+
+
+def crcs_bin(raw):
+    return [struct.unpack_from("<I", raw, 39 + 44 * i + 24 + 8)[0] for i in range((len(raw) - 39) // 44)]
+
+
+@pytest.fixture
+def juego_bin(juego):
+    g, cat, b, _ = juego
+    cat.unlink()
+    unity = pytest.importorskip("test_unity")
+    b = b.rename(b.with_name(f"guiones_{HUELLA}.bundle"))
+    cat = cat.with_name("catalog.bin")
+    cat.write_bytes(catalogo_bin([(OTRA, 0xBBBB2222, 777), (HUELLA, 0xAAAA1111, b.stat().st_size)]))
+    return g, cat, b, lambda: unity.leer(b)["Npc"] == unity.FINE_ES
+
+
+def test_catalogo_bin_traducir_y_restaurar(servidor, juego_bin):
+    g, cat, b, traducido = juego_bin
+    cat0, b0 = cat.read_bytes(), b.read_bytes()
+    rc, out, _ = L.ejecutar(g, servidor, "--unity", "si")
+    assert rc == 0 and traducido() and crcs_bin(cat.read_bytes()) == [0xBBBB2222, 0], out[-2500:]
+    assert "no sabe ajustarlo" not in out and cat.with_name("catalog.bin.bak").read_bytes() == cat0
+    rc, out, _ = L.ejecutar(g, servidor, "--unity", "si", "--reaplicar")      # el paquete ya tiene otro tamano
+    assert rc == 0 and crcs_bin(cat.read_bytes()) == [0xBBBB2222, 0] and not cat.with_name("catalog.bin.bak2").exists(), out[-2500:]
+    L.ejecutar(g, servidor, "--restaurar", "texto")
+    assert crcs_bin(cat.read_bytes()) == [0xBBBB2222, 0]
+    rc, out, _ = L.ejecutar(g, servidor, "--restaurar")
+    assert rc == 0 and cat.read_bytes() == cat0 and b.read_bytes() == b0, out
+
+
+def test_catalogo_bin_dudoso_no_se_sustituye_el_paquete(servidor, juego_bin):
+    g, cat, b, _ = juego_bin
+    cat.write_bytes(catalogo_bin([(HUELLA, 0xAAAA1111, 12345)]))
+    antes = cat.read_bytes(), b.read_bytes()
+    rc, out, _ = L.ejecutar(g, servidor, "--unity", "si")
+    assert rc == 3 and (cat.read_bytes(), b.read_bytes()) == antes and "no se encuentra el CRC" in out, out[-2500:]
+
+
+def test_catalogo_bin_que_ficha_se_cambia(omn):
+    n = f"guiones_{HUELLA}.bundle"
+    raw = catalogo_bin([(HUELLA, 5, 1000), (OTRA, 6, 2000)])
+    assert crcs_bin(omn._catalogo_bin_sin_crc(raw, {n}, {n: {999, 1000}})[0]) == [0, 6]
+    # sin huella en el nombre se busca por el tamano, y si hay dos iguales no se elige ninguna
+    assert crcs_bin(omn._catalogo_bin_sin_crc(raw, {"voces.bundle"}, {"voces.bundle": {2000}})[0]) == [5, 0]
+    doble = catalogo_bin([(HUELLA, 5, 1000), (OTRA, 6, 1000)])
+    assert omn._catalogo_bin_sin_crc(doble, {"voces.bundle"}, {"voces.bundle": {1000}}) == (doble, 0, ["voces.bundle"])
+    # un paquete que el catalogo no nombra (de otra version) no impide seguir
+    viejo = f"guiones_{'cd' * 16}.bundle"
+    assert omn._catalogo_bin_sin_crc(raw, {viejo, "level0"}, {viejo: {3000}}) == (raw, 0, [])
+
+
+def test_catalogo_bin_misma_version(omn):
+    raw = catalogo_bin([(HUELLA, 5, 1000)])
+    assert omn._mismo_catalogo(raw, catalogo_bin([(HUELLA, 0, 1000)]))
+    assert not omn._mismo_catalogo(raw, catalogo_bin([(HUELLA, 5, 1001)]))
+
+
 def test_dry_run_no_toca_el_catalogo(servidor, juego):
     g = juego[0]
     antes = L.arbol_hash(g)

@@ -586,6 +586,7 @@ FMT_TSV = Fmt(r"\\.|\r?\n|<[^>]+>|\{[^{}]*\}|%[sd]|" + _NGUI)
 FMT_GEN = Fmt(r"\\.|\r?\n|<[^>]+>|\{[^{}]*\}|%\d*\$?[sdif](?![A-Za-z])|%\([^)]*\)[sdif]|" + _NGUI + r"|\[[A-Za-z_]\w*\]")
 FMT_PO = Fmt(r"\\.|%%|%\d*\$?[sdif](?![A-Za-z])|%\([^)]*\)[sdif]|\{[^{}]*\}|<[^>]+>")
 FMT_NANI = Fmt(r"\\.|<[^>]+>|\{[^{}]*\}|\[[^\[\]\n]+\]|\r?\n")   # [char Kohaku.Happy] [wait 1] [i] [br]: comandos en linea
+FMT_NANILOC = Fmt(r"\||" + FMT_NANI.re.pattern)   # | = sitio donde el guion mete un nombre o una variable: 'Hey |!'
 # Godot: \n y demas escapes, comandos en linea ([sfx puerta] [animation shake]) y BBCode ([b] [color=red]), {variables}, %s
 FMT_GODOT = Fmt(r"\\.|<[^>]+>|\{[^{}]*\}|\[[^\[\]\n]+\]|" + _PRINTF + r"|\r?\n")
 FMT_NONE = Fmt(r"(?!)")
@@ -657,7 +658,7 @@ class EtiquetasAprendidas:
 
     MOTORES = {"unity", "renpy", "rpgmaker", "godot", "otros"}
     POR_FORMATO = {"renpy": "renpy", "rpgmaker": "rpgmaker", "godot": "godot", "utage": "unity", "xunity": "unity",
-                   "naninovel": "unity", "tsvidiomas": "unity"}
+                   "naninovel": "unity", "naniloc": "unity", "tsvidiomas": "unity"}
 
     def __init__(self):
         self.carpeta: Path | None = None
@@ -2882,7 +2883,7 @@ def contexto_doc(originales: list[str], actual, fmt: Fmt, i0: int, i1: int, quie
     while i >= 0 and len(antes) < CTX_ANTES:
         o = fmt.sin(originales[i]).strip()
         t = fmt.sin(actual(i)).strip()
-        if t:
+        if t and not TIPO_NET_RE.fullmatch(t):
             if o and t != o:  # ya traducida: se ensena el original y su traduccion
                 antes.append(_pref(quien, i) + f"{o[:CTX_CHARS // 2 + 40]} => {t[:CTX_CHARS]}")
             else:
@@ -2893,7 +2894,7 @@ def contexto_doc(originales: list[str], actual, fmt: Fmt, i0: int, i1: int, quie
     i = i1 + 1
     while i < len(originales) and len(despues) < CTX_DESPUES:
         t = fmt.sin(originales[i]).strip()
-        if t:
+        if t and not TIPO_NET_RE.fullmatch(t):
             despues.append(_pref(quien, i) + t[:CTX_CHARS])
         i += 1
     return antes, despues
@@ -2905,7 +2906,7 @@ def actualizar_cola(ctx: Ctx, originales: list[str], actual, fmt: Fmt, quien=Non
     i = len(originales) - 1
     while i >= 0 and len(res) < CTX_ANTES:
         t = fmt.sin(actual(i)).strip()
-        if t:
+        if t and not TIPO_NET_RE.fullmatch(t):
             res.append(_pref(quien, i) + t[:CTX_CHARS])
         i -= 1
     if res:
@@ -3173,9 +3174,13 @@ CAMPO_CONTROL_RE = re.compile(r"(?:Axis|AxisName|ButtonName)$", re.I)
 CONTROL_UNITY_RE = re.compile(r"Mouse (?:ScrollWheel|X|Y)|Horizontal|Vertical|Fire\d|Jump|Submit|Cancel|Window Shake [XY]|"
                               r"Debug (?:Horizontal|Vertical|Previous|Next|Validate|Persistent|Reset|Multiplier)|Enable Debug Button \d")
 TIPO_NET_RE = re.compile(r"[A-Za-z_][\w+`]*(?:\.[\w+`]+)*(?:\[.*\])?, ?(?:Assembly-CSharp[\w-]*|UnityEngine[\w.]*|Unity\.[\w.]+|mscorlib|"
-                         r"netstandard)(?:, .*)?|[A-Za-z_][\w+`]*(?:\.[\w+`]+)+(?:\[.*\])?, ?System[\w.]*|[\w.+`]+, ?[\w.-]+, ?Version=.*")
+                         r"netstandard)(?:, .*)?|[A-Za-z_][\w+`]*(?:\.[\w+`]+)+(?:\[.*\])?, ?System[\w.]*|[\w.+`]+, ?[\w.-]+, ?Version=.*|"
+                         r"[A-Za-z_][\w+`]*(?:\.[A-Za-z_][\w+`]*){2,}(?:\[.*\])?, ?[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+")
+# Ajustes del motor Naninovel: variables que son expresiones, canales de sonido, rutas y la lista de idiomas
+CLASES_INTERNAS = {"Naninovel." + c for c in ("CustomVariablesConfiguration", "AudioConfiguration", "ProjectResources",
+                                              "LocalizationConfiguration", "InputConfiguration", "ResourceProviderConfiguration")}
 TEXTOS_REFS = "mono_refs.gz"   # en <paquete>_omnibus: en que objetos va cada texto de mono/_textos_*.json
-FILTRO_MONO = 8  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
+FILTRO_MONO = 9  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
 
 
 def _campo(ruta: list) -> str:
@@ -3212,6 +3217,25 @@ def parece_ruta(t: str, rotulo: bool = False) -> bool:
         return False   # una frase
     lado = r"[A-Z][A-Za-z']*(?: [A-Za-z']+)?"
     return not (rotulo and re.fullmatch(lado + " ?/ ?" + lado, s))
+
+
+# ---------- Guion compilado de Naninovel (un MonoBehaviour con todo el guion)
+RUTA_GUION = ["textMap", "idToText", "values"]
+
+
+def es_guion_naninovel(tree) -> bool:
+    if not isinstance(tree, dict) or "playlist" not in tree or not isinstance(tree.get("textMap"), dict):
+        return False
+    k = tree["textMap"].get("idToText")
+    return isinstance(k, dict) and isinstance(k.get("keys"), list) and isinstance(k.get("values"), list)
+
+
+def candidatos_guion(tree, con_documento: set[str]) -> list[tuple[list, str]]:
+    """El texto que se ve esta solo en textMap: lo demas son ordenes, fondos y notas del autor, y traducirlo rompe el guion.
+    Las lineas que tienen sitio en un documento de traduccion del propio juego se traducen alli."""
+    k = tree["textMap"]["idToText"]
+    return [(RUTA_GUION + [i], t) for i, (ident, t) in enumerate(zip(k["keys"], k["values"]))
+            if ident not in con_documento and isinstance(t, str) and re.search(r"[^\W\d_]{2}", t) and necesita_traduccion(t, FMT_UTAGE)]
 
 
 # ---------- Unity MonoBehaviour: se exporta como lista [{"p": ruta en el arbol, "english": texto}] (formato Utage)
@@ -3706,6 +3730,72 @@ class HNaninovel:
         return ParsedLineas(lines, slots, textos, bom)
 
 
+# ---------- 6b. Documentos de traduccion de Naninovel (el juego trae otro idioma, a veces a medias)
+#   ; English <en> to Spanish <es> localization document for 'Capitulos/Ana_1' Naninovel scenario script
+#   # ~8a42926f|~29959748                     ; NO
+#   ; > ana: |#~8a42926f|{PlayerName}|        Confirmation.No:
+#   ; Hey |! What are you doing here?         (texto gestionado: menus y nombres)
+#   (aqui va la traduccion; vacia = el juego muestra el ingles)
+# Solo se rellenan los huecos: lo que ya venia traducido se respeta.
+NANILOC_CAB = re.compile(r"\ufeff?; .*?<[\w\-]+> to .*?<([\w\-]+)> localization document for '([^']+)'")
+NANILOC_CLAVE = re.compile(r"([\w.\-/]+):[ \t]*")
+
+
+class HNaniLoc:
+    nombre, fmt = "naniloc", FMT_NANILOC
+
+    def parse(self, raw: bytes, path: Path):
+        lines, bom = _lineas(raw)
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += "\n"
+            lines.append("")
+        gestionado = bool(lines) and "managed text document" in lines[0]
+        slots, textos, hechos = [], [], set()
+        fuente: list[str] = []
+        for li, line in enumerate(lines[1:], 1):
+            body = line.rstrip("\r\n")
+            if body.startswith("#"):
+                fuente = []
+            elif body.startswith(";"):
+                if not body.startswith("; > "):   # '; > ' es una nota: quien habla y donde van las variables
+                    fuente.append(body[1:].strip())
+            elif len(fuente) == 1 and fuente[0]:
+                m = NANILOC_CLAVE.match(body) if gestionado else None
+                if gestionado and not m:
+                    fuente = []
+                    continue
+                ini = m.end() if m else 0
+                if body[ini:].strip():
+                    hechos.add(len(textos))
+                textos.append(body[ini:] if body[ini:].strip() else fuente[0])
+                slots.append((li, ini, len(body), True))
+                fuente = []
+            elif body.strip():
+                fuente = []
+        pl = ParsedLineas(lines, slots, textos, bom)
+        pl.hechos = hechos
+        return pl
+
+
+def lineas_con_documento(base: Path) -> dict[str, set[str]]:
+    """{guion: identificadores de linea} de los documentos de traduccion al castellano que trae el juego."""
+    res: dict[str, set[str]] = {}
+    for p in iter_files(base, {".txt"}):
+        if p.parent.name != "textassets" or not p.parent.parent.name.endswith(SUFIJO_UNITY):
+            continue
+        if not NANILOC_CAB.match(_cabecera(p).decode("utf-8", "ignore")):
+            continue
+        txt = p.read_bytes().decode("utf-8", "ignore")
+        m = NANILOC_CAB.match(txt)
+        if _cod_idioma(m.group(1)) == "es":
+            res.setdefault(m.group(2), set()).update(i.strip() for x in re.findall(r"(?m)^# (.+)$", txt) for i in x.split("|"))
+    return res
+
+
+def _firma_documentos(documentos: dict[str, set[str]]) -> str:
+    return hashlib.sha1(repr(sorted((k, sorted(v)) for k, v in documentos.items())).encode("utf-8")).hexdigest()
+
+
 CLAVES_NEGRAS = {"id", "uid", "guid", "key", "path", "file", "filename", "url", "uri", "type", "class", "tag",
                  "tags", "icon", "image", "sprite", "sound", "music", "bgm", "se", "color", "font", "script",
                  "code", "version", "lang", "language", "locale", "hash", "md5", "sha1", "email", "src", "href",
@@ -3715,6 +3805,8 @@ CLAVES_NEGRAS = {"id", "uid", "guid", "key", "path", "file", "filename", "url", 
 def parece_identificador(s: str) -> bool:
     """Rutas, ids, hashes, snake_case...: cadenas sin espacios que no son una palabra normal."""
     s = s.strip()
+    if TIPO_NET_RE.fullmatch(s):   # 'Naninovel.Commands.AddChoice, Elringus.Naninovel.Runtime, Version=0.0.0.0'
+        return True
     if " " in s or CJK_RE.search(s):
         return False
     if re.fullmatch(r"[A-Za-z]+[.!?]?", s) and not re.search(r"[a-z][A-Z]", s):
@@ -3916,7 +4008,7 @@ class HGodot:
 
 
 HANDLERS = {"utage": HUtage(), "tsvidiomas": HTsvIdiomas(), "xunity": HXUnity(), "renpy": HRenpy(), "rpgmaker": HRpgMaker(),
-            "vntxt": HVnTxt(), "generico": HGenerico(), "po": HPo(), "naninovel": HNaninovel(), "godot": HGodot()}
+            "vntxt": HVnTxt(), "generico": HGenerico(), "po": HPo(), "naninovel": HNaninovel(), "naniloc": HNaniLoc(), "godot": HGodot()}
 
 
 CABECERA_DETECCION = 400_000  # bytes que se leen de un .txt/.po para reconocer su formato (no hace falta el archivo entero)
@@ -3986,6 +4078,8 @@ def detectar(path: Path, base: Path, args, raw: bytes | None = None):
         elif (len(re.findall(r"(?m)^\s*index\s+\d+", txt)) >= 2
               or len(re.findall(r'(?m)^[ \t]*button[ \t]+\d+[ \t]+"', txt)) >= 2):
             h = HANDLERS["vntxt"]
+        elif (m := NANILOC_CAB.match(txt)):
+            h = HANDLERS["naniloc"] if _cod_idioma(m.group(1)) == "es" else None   # los documentos de otros idiomas no se tocan
         elif HNaninovel.parece(txt):
             h = HANDLERS["naninovel"]
         else:
@@ -6105,6 +6199,7 @@ def _con_listas_corregidas(gen) -> None:
     pedir, listos = gen.get_nodes_up, {}
 
     def nodos(ensamblado, clase):
+        gen.ultima_clase = clase
         k = (ensamblado, clase)
         if k not in listos:
             listos[k] = _corregir_listas(pedir(ensamblado, clase))
@@ -6192,7 +6287,8 @@ class _LectorMono:
     """Lee MonoBehaviour sin repetir trabajo: la estructura se pide una vez por clase, y los objetos de las clases que no tienen
     ningun campo de texto (imagenes, colisiones...) no se abren. Suelen ser casi todos, y un juego puede tener millones."""
 
-    def __init__(self) -> None:
+    def __init__(self, gen=None) -> None:
+        self.gen = gen
         self.clases: dict = {}      # clase -> estructura, o None si no tiene campos de texto
         self.fallos: Counter = Counter()
 
@@ -6227,7 +6323,12 @@ class _LectorMono:
             if self.fallos[c] >= 3:
                 raise ValueError("estructura desconocida")   # fallaria igual en cada objeto de la clase
             try:
+                if self.gen is not None:
+                    self.gen.ultima_clase = ""
                 nodo = obj._get_typetree_node()
+                if getattr(self.gen, "ultima_clase", "") in CLASES_INTERNAS:
+                    self.clases[c] = None
+                    return None, None
                 arbol = obj.read_typetree(nodo)
             except Exception:
                 self.fallos[c] += 1
@@ -6325,7 +6426,7 @@ def _textos_previos(out: Path, ent: dict) -> list:
     return [(i["p"], orig.get(json.dumps(i["p"])), i["english"]) for i in _cargar_json(f.read_bytes())]
 
 
-def _unir_textos(arbol, previos: list) -> list:
+def _unir_textos(arbol, previos: list, candidatos: list | None = None) -> list:
     """Textos de un objeto para _TextosUnicos.anadir: los que se ven ahora en el paquete mas los ya exportados antes, con su
     traduccion. Si el paquete trae otra frase en ingles, el juego se ha actualizado y vale la nueva."""
     res, vistos = [], set()
@@ -6338,7 +6439,9 @@ def _unir_textos(arbol, previos: list) -> list:
             orig = actual = hay
         vistos.add(json.dumps(ruta))
         res.append((ruta, orig, actual, hay))
-    return res + [(ruta, t, t, t) for ruta, t in candidatos_mono(arbol) if json.dumps(ruta) not in vistos]
+    if candidatos is None:
+        candidatos = candidatos_mono(arbol)
+    return res + [(ruta, t, t, t) for ruta, t in candidatos if json.dumps(ruta) not in vistos]
 
 
 def _por_unificar(base: Path) -> bool:
@@ -6403,6 +6506,29 @@ def _separar_compartidos(man: dict, out: Path) -> int:
 
 
 def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> int:
+    n = _extraer_unity(base, args, texto, texturas, dry)
+    if n and texto and not dry:
+        # los guiones pueden estar en un paquete y sus documentos en otro que se lee despues: esos guiones se leen otra vez
+        documentos = lineas_con_documento(base)
+        if documentos:
+            print(f"  El juego ya trae parte en castellano ({len(documentos)} documentos): se completa lo que falta. "
+                  "Elige Spanish en los ajustes del juego para verlo.")
+        firma, repetir = _firma_documentos(documentos), 0
+        for mp in base.rglob("manifiesto.json"):
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                if mp.parent.name.endswith(SUFIJO_UNITY) and man.get("documentos", firma) != firma:
+                    man["hecho"] = [h for h in man["hecho"] if h != "texto"]
+                    escritura_atomica(mp, json.dumps(man, ensure_ascii=False, indent=1).encode("utf-8"))
+                    repetir += 1
+            except Exception:
+                continue
+        if repetir:
+            n = max(n, _extraer_unity(base, args, texto, texturas, dry))
+    return n
+
+
+def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> int:
     paquetes = [p for p in iter_files(base, UNITY_EXTS | {""})
                 if es_paquete_unity(p) and not any(part.endswith(SUFIJO_UNITY) for part in p.parts)]
     if not paquetes:
@@ -6416,6 +6542,7 @@ def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> i
         OMITIDOS.update(str(p) for p in paquetes)
         return 0
     hechos = 0
+    documentos: dict[str, set[str]] | None = None
     for asset in paquetes:
         out = asset.with_name(asset.name + SUFIJO_UNITY)
         man_path = out / "manifiesto.json"
@@ -6447,14 +6574,16 @@ def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> i
             print("     no se ha podido leer ningun objeto (paquete danado, cifrado o de un formato no soportado)")
             continue
         if "texto" in faltan:
-            man["typetree"] = _generador_typetree(env, base, args) is not None
+            gen = _generador_typetree(env, base, args)
+            man["typetree"] = gen is not None
             man["typetree_intentos"] = man.get("typetree_intentos", 0) + 1
         n_ent = 0
         n_sin_tree = 0
         n_mono = 0
         ents = _Entradas(man["entradas"])
-        lector, unicos, previos = _LectorMono(), _TextosUnicos(out), {}
+        lector, unicos, previos = _LectorMono(gen if "texto" in faltan else None), _TextosUnicos(out), {}
         if "texto" in faltan:
+            man.pop("documentos", None)
             try:
                 viejo = _TextosUnicos.cargar(out)
                 for cab, pid, refs in viejo.refs if viejo else ():
@@ -6510,19 +6639,33 @@ def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> i
                         if (cab, pid) in previos:   # antes si se leia: se conserva lo que se saco
                             unicos.anadir(cab, pid, previos[(cab, pid)])
                         continue
-                    if tree is None:
-                        continue
                     antes = previos.get((cab, pid)) or []
-                    previo = [x for x in antes if not _es_dato_interno(_campo(x[0]), x[2])]
+                    if tree is None:   # clase sin texto: lo que se saco antes de ella eran datos internos
+                        internos += sum(x[3] != x[1] for x in antes)
+                        continue
+                    cands = None
+                    if es_guion_naninovel(tree):
+                        if documentos is None:
+                            documentos = lineas_con_documento(base)
+                        man["documentos"] = _firma_documentos(documentos)
+                        con_doc = documentos.get(str(tree.get("path", "")), set())
+                        claves = tree["textMap"]["idToText"]["keys"]
+                        cands = candidatos_guion(tree, con_doc)
+
+                    def sirve(x, tree=tree, cands=cands) -> bool:
+                        return x[0][:3] == RUTA_GUION if cands is not None else not _es_dato_interno(_campo(x[0]), x[2])
+                    previo = [x for x in antes if sirve(x)]
                     internos += sum(x[3] != x[1] for x in antes if x not in previo)   # los que ya se cambiaron en el paquete
                     if ent:   # exportado por una version anterior en su propio archivo: pasa a los textos unicos
                         try:
                             antes = _textos_previos(out, ent)
-                            previo = [x for x in antes if not _es_dato_interno(_campo(x[0]), x[2])]
+                            previo = [x for x in antes if sirve(x)]
                             internos += len(antes) - len(previo)
                         except Exception:
                             pass
-                    textos = _unir_textos(tree, previo)
+                    if cands is not None:   # lo que ya se tradujo aqui se conserva; lo demas del documento se traduce alli
+                        previo = [x for x in previo if x[2] != x[1] or not 0 <= x[0][3] < len(claves) or claves[x[0][3]] not in con_doc]
+                    textos = _unir_textos(tree, previo, cands)
                     if ent:
                         ent["quitar"] = True
                     if not textos:
@@ -6789,12 +6932,17 @@ def _buscar_objeto(por_id: dict, e: dict):
 CRC_CATALOGO_RE = re.compile(r'("m_Crc":)(\d+)')
 
 
+CATALOGO_BIN = struct.pack("<Ii", 0x0de38942, 2)   # principio de catalog.bin (Addressables 2): marca y version
+
+
 def es_catalogo(path: Path, raw: bytes) -> bool:
-    return path.name.lower().startswith("catalog") and b'"m_ExtraDataString"' in raw
+    """catalog.json (Addressables 1) o catalog.bin (Addressables 2)."""
+    nombre = path.name.lower()
+    return nombre.startswith("catalog") and (raw.startswith(CATALOGO_BIN) if nombre.endswith(".bin") else b'"m_ExtraDataString"' in raw)
 
 
 def _catalogos(base: Path) -> list[Path]:
-    return [p for p in iter_files(base, {".json"}) if p.name.lower().startswith("catalog") and es_catalogo(p, p.read_bytes())]
+    return [p for p in iter_files(base, {".json", ".bin"}) if p.name.lower().startswith("catalog") and es_catalogo(p, p.read_bytes())]
 
 
 def _catalogo_sin_crc(raw: bytes, bundles: set[str] | None) -> tuple[bytes, int]:
@@ -6832,8 +6980,61 @@ def _catalogo_sin_crc(raw: bytes, bundles: set[str] | None) -> tuple[bytes, int]
     return raw.replace(viejo.encode(), base64.b64encode(bytes(extra))), n
 
 
+def _catalogo_bin_sin_crc(raw: bytes, bundles: set[str], tamanos: dict[str, set[int]]) -> tuple[bytes, int, list[str]]:
+    """(catalog.bin con el CRC de esos .bundle a 0, cuantos ha cambiado, los que no se han podido situar con seguridad).
+    Addressables 2 guarda de cada paquete cinco enteros: posicion de su huella, nombre, CRC, tamano y posicion de las opciones
+    (AssetBundleRequestOptionsSerializationAdapter). Se busca por la huella, que suele ir en el nombre del archivo, o si no por el
+    tamano. Solo se acepta si el tamano es el del archivo, las opciones tienen sentido y no hay otra ficha igual."""
+    sal, n, dudosos = bytearray(raw), 0, []
+
+    def posiciones(b: bytes):
+        i = raw.find(b)
+        while i >= 0:
+            yield i
+            i = raw.find(b, i + 1)
+
+    def ficha(f: int, tams: set[int]) -> bool:
+        if f < 0 or f + 20 > len(raw):
+            return False
+        huella, nombre, _, tam, op = struct.unpack_from("<5I", raw, f)
+        if tam not in tams or huella + 16 > len(raw) or (nombre != 0xFFFFFFFF and nombre & 0x3FFFFFFF >= len(raw)) or op + 8 > len(raw):
+            return False
+        espera, redirecciones, reintentos, marcas = struct.unpack_from("<hBBI", raw, op)
+        return espera >= 0 and redirecciones <= 128 and reintentos <= 128 and marcas < 256
+    for nombre in sorted(b for b in bundles if b.endswith(".bundle")):
+        m = re.search(r"(?:^|_)([0-9a-f]{32})\.bundle$", nombre)
+        huellas = list(posiciones(bytes.fromhex(m.group(1)))) if m else []
+        tams = tamanos.get(nombre, set())
+        if huellas:
+            fichas = {f for h in huellas for f in posiciones(struct.pack("<I", h)) if ficha(f, tams)}
+        elif not tams or (m and m.group(1).encode() not in raw and m.group(1).encode("utf-16-le") not in raw):
+            continue   # no va con este catalogo: el juego no lo carga con el
+        else:
+            fichas = {f - 12 for t in tams for f in posiciones(struct.pack("<I", t)) if ficha(f - 12, tams)}
+        if len(fichas) != 1:
+            dudosos.append(nombre)
+            continue
+        f = fichas.pop() + 8
+        if struct.unpack_from("<I", raw, f)[0]:
+            struct.pack_into("<I", sal, f, 0)
+            n += 1
+    return bytes(sal), n, dudosos
+
+
+def _tamanos_bundles(cat: Path) -> dict[str, set[int]]:
+    """Tamanos de cada .bundle que acompana al catalogo y de sus copias .bak (el catalogo guarda el del original)."""
+    res: dict[str, set[int]] = {}
+    for p in cat.parent.rglob("*.bundle*"):
+        m = re.match(r"(.+\.bundle)(?:\.bak.*)?$", p.name.lower())
+        if m and p.is_file():
+            res.setdefault(m.group(1), set()).add(p.stat().st_size)
+    return res
+
+
 def _mismo_catalogo(a: bytes, b: bytes) -> bool:
     """Los dos son de la misma version del juego: solo se diferencian, como mucho, en los CRC."""
+    if a.startswith(CATALOGO_BIN) and b.startswith(CATALOGO_BIN):
+        return len(a) == len(b) and all(x == y or not x or not y for x, y in zip(a, b))
     try:
         return _catalogo_sin_crc(a, None)[0] == _catalogo_sin_crc(b, None)[0]
     except Exception:
@@ -6844,7 +7045,12 @@ def ajustar_catalogos(base: Path, bundles: set[str], args) -> None:
     """Quita la comprobacion de CRC de los .bundle que se van a sustituir (o ya se sustituyeron), con copia del catalogo."""
     for cat in _catalogos(base):
         raw = cat.read_bytes()
-        nuevo, n = _catalogo_sin_crc(raw, bundles)
+        if cat.suffix.lower() == ".bin":
+            nuevo, n, dudosos = _catalogo_bin_sin_crc(raw, bundles, _tamanos_bundles(cat))
+            if dudosos:
+                raise ValueError(f"{cat.name}: no se encuentra el CRC de {', '.join(dudosos[:3])}; el juego podria rechazar el paquete traducido")
+        else:
+            nuevo, n = _catalogo_sin_crc(raw, bundles)
         if not n:
             continue
         copia = ultima_copia(cat)
@@ -6870,8 +7076,9 @@ def _revisar_catalogos(base: Path, args) -> None:
     except Exception as e:
         print(f"     AVISO: no se pudo revisar el catalogo de Addressables ({type(e).__name__}: {e})")
         _log_reinyeccion(base, f"catalogo: {e}\n{traceback.format_exc()}")
-    if any(p.stem.lower().startswith("catalog") for p in iter_files(base, {".bin", ".bundle"})):
-        print("     AVISO: el catalogo de este juego es binario o va comprimido y este programa no sabe ajustarlo. Si el juego da\n"
+    if any(p.stem.lower().startswith("catalog") and (p.suffix.lower() == ".bundle" or not _cabecera(p).startswith(CATALOGO_BIN))
+           for p in iter_files(base, {".bin", ".bundle"})):
+        print("     AVISO: el catalogo de este juego va comprimido o es de otra version, y este programa no sabe ajustarlo. Si el juego da\n"
               "     el error 'CRC Mismatch' o le falta contenido, usa --restaurar.")
 
 
@@ -7741,7 +7948,7 @@ def restaurar_originales(base: Path, que: str = "unity", solo: set | None = None
     textos: set[Path] = set()
     for bak in iter_files(base, {".bak"}):
         dst = bak.with_suffix("")
-        if dst.suffix.lower() == ".json" and es_catalogo(dst, bak.read_bytes()):
+        if dst.suffix.lower() in (".json", ".bin") and es_catalogo(dst, bak.read_bytes()):
             if que == "texto":
                 continue   # va con los paquetes: con su CRC original, los traducidos no cargarian
             copia = ultima_copia(dst)
@@ -9179,7 +9386,7 @@ def main() -> None:
     global APAGAR_AL_TERMINAR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=DEFAULT_DIR)
-    ap.add_argument("--tipo", default="auto", choices=["auto", "utage", "tsvidiomas", "xunity", "renpy", "rpgmaker", "vntxt", "generico", "po", "naninovel", "godot"])
+    ap.add_argument("--tipo", default="auto", choices=["auto", "utage", "tsvidiomas", "xunity", "renpy", "rpgmaker", "vntxt", "generico", "po", "naninovel", "naniloc", "godot"])
     ap.add_argument("--imagenes", action="store_true", help="traducir tambien el texto dentro de las imagenes")
     ap.add_argument("--unity", default="auto", choices=["auto", "si", "no"],
                     help="extraer paquetes Unity (auto: solo si no hay textos sueltos)")
