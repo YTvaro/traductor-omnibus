@@ -7561,10 +7561,11 @@ def restaurar_originales(base: Path, que: str = "unity", solo: set | None = None
         pares = {d: b for d, b in pares.items() if d.name.lower() in solo}
     elif que in ("texto", "todo"):
         pares.update(_pares_renpy(base))
-    n = 0
+    n, fallidos = 0, []
     for dst, bak in sorted(pares.items()):
         if not bak.exists():
             print(f"  {dst.name}: la copia {bak} ya no existe")
+            fallidos.append(dst)
             continue
         if dst.exists() and dst.stat().st_size == bak.stat().st_size:
             try:
@@ -7581,6 +7582,7 @@ def restaurar_originales(base: Path, que: str = "unity", solo: set | None = None
                 n += 1
             except Exception as e:
                 print(f"     no se pudo: {e}")
+                fallidos.append(dst)
     if not pares and que != "unity":
         print("  No hay ninguna copia .bak " + ("de archivos de texto " if que == "texto" else "") + "en esta carpeta: no hay nada "
               "que restaurar.")
@@ -7593,6 +7595,10 @@ def restaurar_originales(base: Path, que: str = "unity", solo: set | None = None
             print(f"    {time.strftime('%d/%m %H:%M', time.localtime(mt))}  {tam / 1048576:9.1f} MB  {p}")
     else:
         print(f"  {n} archivos restaurados." if not dry else "  (dry-run: no se ha tocado nada)")
+    if fallidos and not dry:
+        OMITIDOS.update(map(str, fallidos))
+        print(f"  {len(fallidos)} archivos NO se han podido restaurar: {', '.join(d.name for d in fallidos[:5])}"
+              + (" ..." if len(fallidos) > 5 else "") + " (el motivo esta arriba).")
     return n
 
 
@@ -9141,6 +9147,9 @@ def main() -> None:
     if args.restaurar:
         print(f"=== Restaurando originales en {base} ===")
         restaurar_originales(base, args.restaurar, None, dry)
+        if OMITIDOS:
+            print("Queda algo por hacer: el programa termina con el codigo de salida 3.")
+            sys.exit(3)
         return
     if args.vigilar:
         vigilar_juego(base, args)

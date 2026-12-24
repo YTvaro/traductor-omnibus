@@ -18,7 +18,7 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 - No hay ningún nombre protegido de serie: se indican con `proteger.txt` o `--proteger`.
 - Las traducciones con cifras cambiadas, honoríficos perdidos, posible censura o texto a medio traducir no se guardan: la línea conserva el original.
 - El programa pregunta antes de instalar paquetes o descargar herramientas, y usa versiones fijadas.
-- Termina con el código 3 si queda algo sin traducir o sin poder leer.
+- Termina con el código 3 si queda algo sin traducir o sin poder leer, o si `--restaurar` no puede devolver algún archivo.
 - Al actualizarse un juego, se guarda otra copia del original nuevo sin borrar la anterior.
 
 ### Corregido
