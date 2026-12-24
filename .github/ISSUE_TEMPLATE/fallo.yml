@@ -1,0 +1,45 @@
+name: Fallo
+description: Algo no funciona como debería
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Antes de pegar un registro, quita rutas, nombres de usuario y claves. No adjuntes archivos de juegos comerciales.
+  - type: textarea
+    id: que
+    attributes:
+      label: Qué ha pasado y qué esperabas
+    validations:
+      required: true
+  - type: input
+    id: orden
+    attributes:
+      label: Orden que has ejecutado
+      placeholder: python traductor_omnibus.py --dir "JUEGO" --dry-run
+    validations:
+      required: true
+  - type: dropdown
+    id: motor
+    attributes:
+      label: Motor del juego
+      options: [Ren'Py, RPG Maker, Unity, Godot, Naninovel, XUnity, Otro o no lo sé]
+    validations:
+      required: true
+  - type: input
+    id: entorno
+    attributes:
+      label: Sistema operativo, versión de Python y modelo de Ollama
+    validations:
+      required: true
+  - type: textarea
+    id: salida
+    attributes:
+      label: Mensajes del programa
+      render: text
+  - type: checkboxes
+    id: revisado
+    attributes:
+      label: Comprobaciones
+      options:
+        - label: He quitado los datos personales de lo que adjunto.
+          required: true

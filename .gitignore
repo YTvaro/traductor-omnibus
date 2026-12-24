@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Copias y restos que deja el traductor junto al juego
+*.bak
+*.bak[0-9]*
+*.antes_de_restaurar
+*.tmp
+*.extraido
+*.omnibus_nuevo
+.omnibus_*
+.traducciones.cache
+*_omnibus/
+*.pck_godot/
+
+# Informes y registros (pueden llevar rutas y textos del juego)
+*.log
+aprendizaje.txt
+etiquetas_vistas.txt
+formatos_desconocidos.txt
+glosario.sugerido.txt
+ingles_pendiente.txt
+personajes.sugerido.txt
+preparacion.sugerida.txt
+
+# Configuracion personal del usuario
+contexto.txt
+etiquetas.txt
+glosario.txt
+personajes.txt
+proteger.txt
+resultados_evaluacion/

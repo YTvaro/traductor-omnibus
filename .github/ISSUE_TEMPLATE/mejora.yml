@@ -1,0 +1,20 @@
+name: Mejora
+description: Una idea o un formato nuevo
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problema
+    attributes:
+      label: Qué necesitas y por qué
+    validations:
+      required: true
+  - type: textarea
+    id: propuesta
+    attributes:
+      label: Cómo podría funcionar
+  - type: textarea
+    id: muestra
+    attributes:
+      label: Muestra del formato
+      description: Escrita por ti o con una licencia que permita compartirla.
+      render: text

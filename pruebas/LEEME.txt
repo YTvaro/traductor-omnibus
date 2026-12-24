@@ -1,0 +1,17 @@
+Pruebas de traductor_omnibus.py. No tocan juegos reales ni la carpeta de usuario: todo ocurre en carpetas temporales.
+
+Uso (Python 3.12+), desde la carpeta que contiene traductor_omnibus.py:
+  python -m pip install pytest requests
+  python -m pytest pruebas -q
+
+Opcional, para las pruebas de Unity, imagenes y .rpa (si falta algo, esas pruebas se saltan):
+  python -m pip install UnityPy pillow numpy opencv-python rapidocr onnxruntime unrpa rpycdec
+
+Variables opcionales:
+  OMNIBUS_SRC         otra copia de traductor_omnibus.py que probar
+  OMNIBUS_OUT         carpeta donde dejar las observaciones
+  OMNIBUS_RENPY_DEMO  carpeta con los .rpy o .rpyc de un juego Ren'Py libre (p. ej. The Question)
+
+Los juegos son sinteticos y Ollama esta simulado (fake_ollama.py): no miden la calidad de la traduccion. Para eso esta
+evaluacion/evaluar_modelos.py. Resultado esperado: ninguna falla. Las que
+necesitan dependencias que faltan se saltan.
