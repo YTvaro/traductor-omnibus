@@ -235,6 +235,33 @@ def test_restaurar_sin_copias(servidor, tmp_path):
     assert rc == 0 and "no hay nada que restaurar" in out and "NUNCA" not in out
 
 
+def test_restaurar_con_fallo(servidor, tmp_path):
+    """Un archivo que no se puede devolver: codigo 3, los demas se restauran y al repetir se completa."""
+    g = L.crear_rpgm(tmp_path)
+    antes = {k: v for k, v in L.arbol_hash(g).items() if k.startswith("www/")}
+    L.ejecutar(g, servidor)
+    traducido, estorbo = (g / MAPA).read_bytes(), g / (MAPA + ".tmp")
+    estorbo.mkdir()                          # impide preparar el cambio, en Linux y en Windows
+    rc, out, _ = L.ejecutar(g, servidor, "--restaurar", "texto", "--dry-run")
+    assert rc == 0, out
+    rc, out, _ = L.ejecutar(g, servidor, "--restaurar", "texto")
+    assert rc == 3 and "1 archivos NO se han podido restaurar: " + Path(MAPA).name in out, out
+    ahora = L.arbol_hash(g)
+    assert (g / MAPA).read_bytes() == traducido and all(ahora[k] == v for k, v in antes.items() if k != MAPA)
+    estorbo.rmdir()
+    rc, out, _ = L.ejecutar(g, servidor, "--restaurar", "texto")
+    assert rc == 0 and L.arbol_hash(g)[MAPA] == antes[MAPA] and "NO se han podido" not in out
+
+
+def test_restaurar_sin_la_copia_de_un_paquete(servidor, tmp_path):
+    g = L.crear_rpgm(tmp_path)
+    p = g / "datos.unity3d"
+    p.write_bytes(b"traducido")
+    (g / ".omnibus_cambios.json").write_text(json.dumps({"cambios": [{"asset": str(p), "bak": str(p) + ".bak"}]}), encoding="utf-8")
+    rc, out, _ = L.ejecutar(g, servidor, "--restaurar")
+    assert rc == 3 and "ya no existe" in out and p.read_bytes() == b"traducido", out
+
+
 # ------------------------------------------------------------------ 3.5 version nueva del juego
 def test_version_nueva(servidor, tmp_path):
     g = L.crear_rpgm(tmp_path)
