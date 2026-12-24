@@ -571,7 +571,7 @@ class Fmt:
 _NGUI = r"\[(?:[0-9A-Fa-f]{6,8}|-|/?[bBiIuUsS]|/?(?:sub|sup|url|c)|url=[^\]\n]*)\]"
 _NET = r"\{\d+(?:[:,][^{}\n]*)?\}"
 _PRINTF = r"%\d*\$?[-+0#]*\d*(?:\.\d+)?[sdfi](?![A-Za-z])"
-FMT_UTAGE = Fmt(r"<[^>]+>|\r?\n|\\n|" + _NGUI + "|" + _NET + "|" + _PRINTF)
+FMT_UTAGE = Fmt(r"<[^>]+>|\{[A-Za-z_]\w*\}|\r?\n|\\n|" + _NGUI + "|" + _NET + "|" + _PRINTF)
 FMT_RENPY = Fmt(r"\{\{|\[\[|\{[^{}]*\}|\[(?:[^\[\]]|\[[^\[\]]*\])*\]|\\.|%%|%\([^)]*\)[-+0#]*\d*(?:\.\d+)?[sdrfi]|"
                 r"%[-+0#]*\d*(?:\.\d+)?[sdrfi](?![A-Za-z])|\r?\n")
 # RPG Maker (MV/MZ + YEP/VisuStella): \C[2] \C[#ff0000] \N[1] \V[3] \{ \} \. \| \! \> \< \^ \$, \n<Nombre> (cuadro de nombre),
@@ -584,6 +584,7 @@ FMT_XUNITY = Fmt(r"\\.|\r?\n|<[^>]+>|" + _NGUI + "|" + _NET + "|" + _PRINTF)
 FMT_VN = Fmt(r"\\(?![ibnrtcsuIBNRTCSU])[A-Za-z][a-z]+|\\.|<[^>]+>")
 FMT_TSV = Fmt(r"\\.|\r?\n|<[^>]+>|\{[^{}]*\}|%[sd]|" + _NGUI)
 FMT_GEN = Fmt(r"\\.|\r?\n|<[^>]+>|\{[^{}]*\}|%\d*\$?[sdif](?![A-Za-z])|%\([^)]*\)[sdif]|" + _NGUI + r"|\[[A-Za-z_]\w*\]")
+FMT_IDIOMAS = Fmt(r"\$?\{[^{}]*\}|" + FMT_GEN.re.pattern)   # ${db.tabla.campo}
 FMT_PO = Fmt(r"\\.|%%|%\d*\$?[sdif](?![A-Za-z])|%\([^)]*\)[sdif]|\{[^{}]*\}|<[^>]+>")
 FMT_NANI = Fmt(r"\\.|<[^>]+>|\{[^{}]*\}|\[[^\[\]\n]+\]|\r?\n")   # [char Kohaku.Happy] [wait 1] [i] [br]: comandos en linea
 FMT_NANILOC = Fmt(r"\||" + FMT_NANI.re.pattern)   # | = sitio donde el guion mete un nombre o una variable: 'Hey |!'
@@ -2968,7 +2969,16 @@ def iter_files(base: Path, exts: set[str]) -> list[Path]:
 
 
 def es_paquete_unity(p: Path) -> bool:
-    """Paquete de Unity: por su extension o, si es una escena suelta (level0, mainData), por su nombre y su carpeta."""
+    """Paquete de Unity: por su extension o, si es una escena suelta (level0, mainData), por su nombre y su carpeta. Los .ab,
+    extension corta que tambien usan otros programas, se miran por dentro."""
+    if p.suffix.lower() == ".ab":
+        for q in (p, p.with_name(p.name + ".bak")):
+            try:
+                with open(q, "rb") as f:
+                    return f.read(7) in (b"UnityFS", b"UnityWe", b"UnityRa")
+            except OSError:
+                continue
+        return False
     return p.suffix.lower() in UNITY_EXTS or (ESCENA_UNITY_RE.fullmatch(p.name) is not None and p.parent.name.endswith("_Data"))
 
 
@@ -3180,7 +3190,7 @@ TIPO_NET_RE = re.compile(r"[A-Za-z_][\w+`]*(?:\.[\w+`]+)*(?:\[.*\])?, ?(?:Assemb
 CLASES_INTERNAS = {"Naninovel." + c for c in ("CustomVariablesConfiguration", "AudioConfiguration", "ProjectResources",
                                               "LocalizationConfiguration", "InputConfiguration", "ResourceProviderConfiguration")}
 TEXTOS_REFS = "mono_refs.gz"   # en <paquete>_omnibus: en que objetos va cada texto de mono/_textos_*.json
-FILTRO_MONO = 9  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
+FILTRO_MONO = 10  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
 
 
 def _campo(ruta: list) -> str:
@@ -3236,6 +3246,76 @@ def candidatos_guion(tree, con_documento: set[str]) -> list[tuple[list, str]]:
     k = tree["textMap"]["idToText"]
     return [(RUTA_GUION + [i], t) for i, (ident, t) in enumerate(zip(k["keys"], k["values"]))
             if ident not in con_documento and isinstance(t, str) and re.search(r"[^\W\d_]{2}", t) and necesita_traduccion(t, FMT_UTAGE)]
+
+
+# ---------- Guiones de Naninovel anteriores a la version 1.20: cada linea es un objeto [SerializeReference] y Unity guarda sus campos
+# seguidos, sin decir su estructura. El texto se localiza por el nombre de la orden (PrintText, AddChoice) y la forma fija de sus campos.
+_ORDEN_NANI = re.compile(rb"(?:\x09\x00\x00\x00(PrintText)\x00\x00\x00|\x09\x00\x00\x00(AddChoice)\x00\x00\x00)"
+                         rb"\x12\x00\x00\x00Naninovel\.Commands\x00\x00\x1a\x00\x00\x00Elringus\.Naninovel\.Runtime\x00\x00")
+
+
+def _cad_unity(b: bytes, i: int) -> tuple[str, int]:
+    """Cadena de Unity: longitud, UTF-8 y relleno hasta multiplo de 4."""
+    n = struct.unpack_from("<i", b, i)[0]
+    fin = i + 4 + n
+    if n < 0 or fin > len(b) or any(b[fin:(fin + 3) & ~3]):
+        raise ValueError("cadena de Unity no valida")
+    return b[i + 4:fin].decode("utf-8"), (fin + 3) & ~3
+
+
+def _valor_dinamico(b: bytes, i: int) -> int:
+    """Salta un DynamicValue y devuelve donde empieza su ValueText y donde acaba."""
+    _, i = _cad_unity(b, i)
+    val = i + 8
+    _, i = _cad_unity(b, val)
+    n = struct.unpack_from("<i", b, i)[0]
+    if not 0 <= n < 100:
+        raise ValueError("expresiones no validas")
+    i += 4
+    for _ in range(n):
+        _, i = _cad_unity(b, i)
+    return val, i
+
+
+def textos_guion_compilado(b: bytes) -> list[tuple[int, str]]:
+    """[(posicion, texto)] de lo que se ve en pantalla: dialogos y opciones. Lanza una excepcion si algo no encaja."""
+    res = []
+    for m in _ORDEN_NANI.finditer(b):
+        i = m.end()
+        _, i = _valor_dinamico(b, i + 8)            # Wait: valor, tiene valor
+        _, i = _cad_unity(b, i)                     # ConditionalExpression
+        _, i = _valor_dinamico(b, i + 4)
+        _, i = _cad_unity(b, i)                     # playbackSpot
+        i += 8
+        t, j = _cad_unity(b, i)                     # Text / ChoiceSummary
+        if b[j:j + 4] not in (b"\0\0\0\0", b"\1\0\0\0"):
+            raise ValueError("campo de texto no valido")
+        val, _ = _valor_dinamico(b, j + 4)
+        d, _ = _cad_unity(b, val)                   # con {variables}, el texto esta aqui
+        res += [(p, x) for p, x in ((i, t), (val, d)) if x.strip()]
+    return res
+
+
+def poner_en_guion(b: bytes, cambios: dict[int, str]) -> bytes:
+    out, pos = [], 0
+    for i in sorted(cambios):
+        _, fin = _cad_unity(b, i)
+        c = cambios[i].encode("utf-8")
+        out += [b[pos:i], struct.pack("<i", len(c)), c, b"\0" * (-len(c) % 4)]
+        pos = fin
+    return b"".join(out) + b[pos:]
+
+
+def lengua_guion(textos: list[str]) -> str:
+    """'en', 'es' (ya traducido) u 'otro'."""
+    s = "\n".join(textos)
+    if len(cjk_real(s)) >= 0.05 * len(s):
+        return "otro"
+    en, es = _evidencia(s)
+    lat, minimo = idioma_latino(s), max(2, len(textos) // 4)
+    if max(en, es) < minimo or (lat and lat[1] > max(en, es)):
+        return "otro"
+    return "en" if en >= es else "es"
 
 
 # ---------- Unity MonoBehaviour: se exporta como lista [{"p": ruta en el arbol, "english": texto}] (formato Utage)
@@ -3730,6 +3810,12 @@ class HNaninovel:
         return ParsedLineas(lines, slots, textos, bom)
 
 
+def es_esqueleto(raw: bytes) -> bool:
+    """Animaciones de DragonBones y Spine: 'Attack A' es el nombre de una animacion y el juego la busca letra a letra."""
+    return ((b'"armature"' in raw and b'"frameRate"' in raw) or (b'"SubTexture"' in raw and b'"imagePath"' in raw)
+            or (b'"skeleton"' in raw and b'"bones"' in raw and b'"spine"' in raw))
+
+
 # ---------- 6b. Documentos de traduccion de Naninovel (el juego trae otro idioma, a veces a medias)
 #   ; English <en> to Spanish <es> localization document for 'Capitulos/Ana_1' Naninovel scenario script
 #   # ~8a42926f|~29959748                     ; NO
@@ -3737,7 +3823,7 @@ class HNaninovel:
 #   ; Hey |! What are you doing here?         (texto gestionado: menus y nombres)
 #   (aqui va la traduccion; vacia = el juego muestra el ingles)
 # Solo se rellenan los huecos: lo que ya venia traducido se respeta.
-NANILOC_CAB = re.compile(r"\ufeff?; .*?<[\w\-]+> to .*?<([\w\-]+)> localization document for '([^']+)'")
+NANILOC_CAB = re.compile(r"\ufeff?; .*?<[\w\-]+> to .*?<([\w\-]+)> localization document for ['`]([^'`]+)['`]")   # `Menu` en los antiguos
 NANILOC_CLAVE = re.compile(r"([\w.\-/]+):[ \t]*")
 
 
@@ -3775,6 +3861,22 @@ class HNaniLoc:
         pl = ParsedLineas(lines, slots, textos, bom)
         pl.hechos = hechos
         return pl
+
+
+_DOCUMENTOS: dict[Path, dict[str, set[str]]] = {}   # carpeta -> documento -> idiomas que trae (se vacia al leer los paquetes)
+
+
+def _idiomas_documento(carpeta: Path, nombre: str) -> set[str]:
+    """Idiomas para los que esta carpeta trae documento de traduccion de 'nombre'."""
+    if carpeta not in _DOCUMENTOS:
+        d: dict[str, set[str]] = {}
+        for p in carpeta.glob("*.txt"):
+            with open(p, "rb") as f:
+                m = NANILOC_CAB.match(f.read(600).decode("utf-8", "ignore"))
+            if m:
+                d.setdefault(m.group(2), set()).add(_cod_idioma(m.group(1)))
+        _DOCUMENTOS[carpeta] = d
+    return _DOCUMENTOS[carpeta].get(nombre, set())
 
 
 def lineas_con_documento(base: Path) -> dict[str, set[str]]:
@@ -3821,6 +3923,32 @@ def frase_like(s: str) -> bool:
     if len(cjk_real(s)) >= 2:  # el japones/chino no lleva espacios: 2-3 caracteres ya son una palabra o frase
         return True
     return len(s) >= 4 and len(re.findall(r"[A-Za-z']+", s)) >= 2
+
+
+# ---------- 6c. JSON con cada texto en varios idiomas: [{"lang": "en-US", "key": "text", "value": "Hi"}, {"lang": "ja-JP", ...}]
+# Se traduce el ingles en su sitio (el juego se pone en ingles) y los demas idiomas no se tocan.
+IDIOMAS_JSON_RE = re.compile(rb'"lang"\s*:\s*"en(?:[-_]\w+)?"\s*,\s*(?:"key"\s*:\s*"[^"]*"\s*,\s*)?"value"\s*:\s*"[^"]')
+
+
+class HIdiomas:
+    nombre, fmt = "idiomas", FMT_IDIOMAS
+
+    def parse(self, raw: bytes, path: Path):
+        data = _cargar_json(raw)
+        slots: list[tuple] = []
+        pila = [data]
+        while pila:
+            n = pila.pop()
+            if isinstance(n, dict):
+                v, lang = n.get("value"), n.get("lang")
+                if (isinstance(v, str) and v.strip() and isinstance(lang, str) and re.fullmatch(r"en(?:[-_]\w+)?", lang)
+                        and "/" not in str(n.get("key", ""))):   # con barras, la clave es una imagen
+                    slots.append((n, "value"))
+            hijos = n.values() if isinstance(n, dict) else n
+            pila.extend(reversed([v for v in hijos if isinstance(v, (dict, list))]))
+        p = ParsedJson(data, slots, raw.startswith(BOM), raw.count(b"\n") < 3)
+        p.hechos = {i for i, t in enumerate(p.textos) if parece_identificador(t)}
+        return p
 
 
 class HGenerico:
@@ -4008,7 +4136,7 @@ class HGodot:
 
 
 HANDLERS = {"utage": HUtage(), "tsvidiomas": HTsvIdiomas(), "xunity": HXUnity(), "renpy": HRenpy(), "rpgmaker": HRpgMaker(),
-            "vntxt": HVnTxt(), "generico": HGenerico(), "po": HPo(), "naninovel": HNaninovel(), "naniloc": HNaniLoc(), "godot": HGodot()}
+            "vntxt": HVnTxt(), "generico": HGenerico(), "po": HPo(), "naninovel": HNaninovel(), "naniloc": HNaniLoc(), "idiomas": HIdiomas(), "godot": HGodot()}
 
 
 CABECERA_DETECCION = 400_000  # bytes que se leen de un .txt/.po para reconocer su formato (no hace falta el archivo entero)
@@ -4059,10 +4187,12 @@ def detectar(path: Path, base: Path, args, raw: bytes | None = None):
         else:
             if raw is None:
                 raw = path.read_bytes()
-            if es_catalogo(path, raw):
-                return None   # catalogo de Addressables de Unity: rutas e identificadores, nada que traducir
+            if es_catalogo(path, raw) or es_esqueleto(raw):
+                return None   # catalogo de Addressables de Unity o animaciones: rutas e identificadores, nada que traducir
             if b'"english"' in raw:
                 h = HANDLERS["utage"]
+            elif len(IDIOMAS_JSON_RE.findall(raw)) >= 5:
+                h = HANDLERS["idiomas"]
             elif HGenerico.claves and not relset & {"renpy", "lib", "python-packages"} \
                     and path.name.lower() not in {"manifiesto.json", "package.json", "package-lock.json"}:
                 rl = raw.lower()
@@ -4079,9 +4209,13 @@ def detectar(path: Path, base: Path, args, raw: bytes | None = None):
               or len(re.findall(r'(?m)^[ \t]*button[ \t]+\d+[ \t]+"', txt)) >= 2):
             h = HANDLERS["vntxt"]
         elif (m := NANILOC_CAB.match(txt)):
-            h = HANDLERS["naniloc"] if _cod_idioma(m.group(1)) == "es" else None   # los documentos de otros idiomas no se tocan
+            cod = _cod_idioma(m.group(1))
+            h = HANDLERS["naniloc"] if cod == "es" else None   # los documentos de otros idiomas no se tocan...
+            if cod.startswith("en") and "managed text document" in txt[:600] and "es" not in _idiomas_documento(path.parent, m.group(2)):
+                h = HANDLERS["naninovel"]   # ...salvo los menus en ingles si el juego no trae castellano: se traducen en su sitio
         elif HNaninovel.parece(txt):
-            h = HANDLERS["naninovel"]
+            en_ingles = any(c.startswith("en") for c in _idiomas_documento(path.parent, re.sub(r"^-?\d+_", "", path.stem)))
+            h = None if CJK_RE.search(txt) and en_ingles else HANDLERS["naninovel"]
         else:
             ls = [l for l in txt.splitlines() if l.strip() and not l.startswith(("//", "#"))][:400]
             if len(ls) >= 3 and sum(1 for l in ls if XU_KV.match(l)) >= 0.6 * len(ls):
@@ -4524,7 +4658,7 @@ def descubrir_json(base: Path, args, mem: Memoria, dry: bool) -> dict:
             if p.stat().st_size > MAX_JSON_DESCUBRIR:
                 continue
             raw = p.read_bytes()
-            if es_catalogo(p, raw):
+            if es_catalogo(p, raw) or es_esqueleto(raw):
                 continue
             h = detectar(p, base, sin_args, raw)
             if h is not None:
@@ -6507,17 +6641,19 @@ def _separar_compartidos(man: dict, out: Path) -> int:
 
 def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> int:
     n = _extraer_unity(base, args, texto, texturas, dry)
+    _DOCUMENTOS.clear()
     if n and texto and not dry:
         # los guiones pueden estar en un paquete y sus documentos en otro que se lee despues: esos guiones se leen otra vez
         documentos = lineas_con_documento(base)
         if documentos:
             print(f"  El juego ya trae parte en castellano ({len(documentos)} documentos): se completa lo que falta. "
                   "Elige Spanish en los ajustes del juego para verlo.")
-        firma, repetir = _firma_documentos(documentos), 0
+        firma, repetir, ingles = _firma_documentos(documentos), 0, _guiones_ingleses(base)
         for mp in base.rglob("manifiesto.json"):
             try:
                 man = json.loads(mp.read_text(encoding="utf-8"))
-                if mp.parent.name.endswith(SUFIJO_UNITY) and man.get("documentos", firma) != firma:
+                if mp.parent.name.endswith(SUFIJO_UNITY) and (
+                        man.get("documentos", firma) != firma or ingles.intersection(man.get("guiones", {}).get("otros", []))):
                     man["hecho"] = [h for h in man["hecho"] if h != "texto"]
                     escritura_atomica(mp, json.dumps(man, ensure_ascii=False, indent=1).encode("utf-8"))
                     repetir += 1
@@ -6529,8 +6665,9 @@ def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> i
 
 
 def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> int:
-    paquetes = [p for p in iter_files(base, UNITY_EXTS | {""})
+    paquetes = [p for p in iter_files(base, UNITY_EXTS | {".ab", ""})
                 if es_paquete_unity(p) and not any(part.endswith(SUFIJO_UNITY) for part in p.parts)]
+    paquetes.sort(key=lambda p: p.suffix.lower() == ".bundle")   # el guion original suele ir en un .bundle, y los demas idiomas fuera
     if not paquetes:
         return 0
     if dry:
@@ -6550,6 +6687,7 @@ def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> 
         if man_path.exists():
             try:
                 man = json.loads(man_path.read_text(encoding="utf-8"))
+                man["asset"] = str(asset)
             except Exception:
                 pass
         compartidos, internos = _separar_compartidos(man, out), 0
@@ -6584,6 +6722,7 @@ def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> 
         lector, unicos, previos = _LectorMono(gen if "texto" in faltan else None), _TextosUnicos(out), {}
         if "texto" in faltan:
             man.pop("documentos", None)
+            man.pop("guiones", None)
             try:
                 viejo = _TextosUnicos.cargar(out)
                 for cab, pid, refs in viejo.refs if viejo else ():
@@ -6591,6 +6730,8 @@ def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> 
             except Exception as e:
                 print(f"     ({TEXTOS_REFS} no se puede leer: {e}; el texto se saca otra vez del paquete)")
         objetos = list(env.objects)
+        guiones: list[tuple] = []
+        clases_guion: dict = {}
         aviso = time.monotonic() + 10
         for n_obj, obj in enumerate(objetos):
             if time.monotonic() >= aviso:
@@ -6631,6 +6772,10 @@ def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> 
                     cab = getattr(obj.assets_file, "name", "")
                     ent = ents.buscar("MonoBehaviour", pid, cab)
                     try:
+                        if _es_guion_compilado(obj, clases_guion):
+                            crudo = bytes(obj.get_raw_data())
+                            guiones.append((cab, pid, _cad_unity(crudo, 28)[0], textos_guion_compilado(crudo), previos.get((cab, pid)) or []))
+                            continue
                         tree, _ = lector.leer(obj)
                         if tree is None and ent:
                             tree = obj.read_typetree()
@@ -6696,6 +6841,8 @@ def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> 
                     n_ent += 1
             except Exception:
                 continue
+        if guiones:
+            n_ent += _anadir_guiones(base, man, guiones, unicos)
         if "texto" in faltan:
             man["entradas"] = [e for e in man["entradas"] if not e.get("quitar")]
             if unicos.refs or (out / TEXTOS_REFS).is_file():
@@ -6721,6 +6868,65 @@ def _extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> 
     return hechos
 
 
+def _es_guion_compilado(obj, clases: dict) -> bool:
+    """Guion de Naninovel con las lineas en [SerializeReference]. Se mira una vez por clase y solo si el archivo usa esas referencias."""
+    if not getattr(obj.assets_file, "ref_types", None):
+        return False
+    sid = getattr(getattr(obj, "serialized_type", None), "script_id", None)
+    sid = bytes(sid) if sid else None
+    if not sid:
+        return False
+    if (id(obj.assets_file), sid) not in clases:
+        crudo = bytes(obj.get_raw_data())
+        clases[id(obj.assets_file), sid] = b"ScriptLine\0" in crudo and b"Elringus.Naninovel.Runtime" in crudo
+    return clases[id(obj.assets_file), sid]
+
+
+def _guiones_ingleses(base: Path) -> set[str]:
+    """Guiones antiguos de Naninovel de los que el juego trae version en ingles, en cualquiera de sus paquetes ya leidos."""
+    res: set[str] = set()
+    for mp in base.rglob("manifiesto.json"):
+        if mp.parent.name.endswith(SUFIJO_UNITY):
+            try:
+                res.update(json.loads(mp.read_text(encoding="utf-8")).get("guiones", {}).get("ingles", []))
+            except Exception:
+                continue
+    return res
+
+
+def _anadir_guiones(base: Path, man: dict, guiones: list, unicos: "_TextosUnicos") -> int:
+    """Pasa a los textos por traducir los guiones compilados. guiones: [(cab, id, nombre, textos del paquete, extraccion anterior)].
+    Si el juego trae el mismo guion en varios idiomas solo se saca el ingles, que es el que se vera en castellano."""
+    listos: list[tuple] = []
+    for cab, pid, nombre, ts, previo in guiones:
+        antes = {ruta[1]: (orig, actual) for ruta, orig, actual, _ in previo if ruta[0] == "#guion"}
+        textos = []
+        for n, (_, t) in enumerate(ts):
+            orig, actual = antes.get(n, (t, t))
+            if t not in (orig, actual) and necesita_traduccion(t, FMT_UTAGE):
+                orig = actual = t   # el juego se ha actualizado
+            textos.append((["#guion", n], orig, actual, t))
+        listos.append((cab, pid, nombre, [x for x in textos if x[0][1] in antes or (
+            re.search(r"[^\W\d_]{2}", x[3]) and necesita_traduccion(x[3], FMT_UTAGE))], lengua_guion([x[1] for x in textos])))
+    ingles = {x[2] for x in listos if x[4] == "en"}
+    hay = ingles | _guiones_ingleses(base)
+    ya = {x[2] for x in listos if x[4] == "es"} - hay   # el ingles que tradujo una ejecucion anterior
+    hechos, otros, saltados = 0, set(), 0
+    for cab, pid, nombre, textos, lengua in listos:
+        if lengua != "en" and nombre in hay | ya and not (lengua == "es" and nombre in ya):
+            saltados += 1
+            continue
+        if lengua == "otro":
+            otros.add(nombre)
+        if textos:
+            unicos.anadir(cab, pid, textos)
+            hechos += 1
+    man["guiones"] = {"ingles": sorted(ingles | ya), "otros": sorted(otros)}
+    if saltados:
+        print("     el juego trae los guiones en varios idiomas: se traduce el ingles. Pon el juego en ingles para verlo en castellano.")
+    return hechos
+
+
 def _log_reinyeccion(base: Path, texto: str) -> None:
     OMITIDOS.add("reinyeccion: " + texto.split("\n", 1)[0])
     try:
@@ -6738,10 +6944,30 @@ def _copiar_archivo(src: Path, dst: Path) -> None:
     _reemplazar_archivo(tmp, dst)
 
 
+def _ruta_en(base: Path, ruta: str) -> Path | None:
+    """Donde esta en ESTA carpeta un paquete que se apunto con su ruta completa. Si el juego se ha copiado, movido o cambiado de
+    nombre, la ruta apuntada es la de la otra carpeta, que no se debe tocar. None si aqui no esta ni el paquete ni su copia."""
+    p = Path(ruta)
+    if p.is_relative_to(base):
+        return p
+    for i in range(1, len(p.parts)):
+        q = base.joinpath(*p.parts[i:])
+        if q.is_file() or q.with_name(q.name + ".bak").is_file():
+            return q
+    return None
+
+
 def _leer_cambios(base: Path) -> dict:
     try:
         d = json.loads((base / CAMBIOS_JSON).read_text(encoding="utf-8"))
         if isinstance(d, dict) and isinstance(d.get("cambios"), list):
+            aqui = []
+            for c in d["cambios"]:
+                a = _ruta_en(base, c["asset"]) if isinstance(c, dict) and c.get("asset") else None
+                if a is not None:
+                    bak = str(a.with_name(Path(c["bak"]).name)) if c.get("bak") else ""   # la copia va siempre al lado
+                    aqui.append({**c, "asset": str(a), "bak": bak})
+            d["cambios"] = aqui
             return d
     except Exception:
         pass
@@ -6849,6 +7075,7 @@ def _validar_paquete(UnityPy, ruta: Path, n_orig: int, modificados: list, gen) -
         for o in (o for o in lista2 if o.path_id in ids):
             por_id2.setdefault(o.path_id, []).append(o)
         vistos: Counter = Counter()
+        clases_guion: dict = {}
         for tipo, pid in modificados:
             cands = [o for o in por_id2.get(pid, []) if o.type.name == tipo]
             if not cands:
@@ -6862,6 +7089,8 @@ def _validar_paquete(UnityPy, ruta: Path, n_orig: int, modificados: list, gen) -
                     o.read().image.load()
                 elif tipo == "TextAsset":
                     o.read()
+                elif _es_guion_compilado(o, clases_guion):
+                    textos_guion_compilado(bytes(o.get_raw_data()))
                 elif gen is not None:
                     o.read_typetree()
             except Exception as e:
@@ -7112,7 +7341,8 @@ def reinyectar_unity(base: Path, args) -> int:
                 cambiados.append({"tipo": "MonoBehaviour", "id": pid, "cab": cab, "file": f"mono/{pid}", "_textos": suyos})
         if not cambiados:
             continue
-        asset = Path(man["asset"])
+        asset = mp.parent.with_name(mp.parent.name[:-len(SUFIJO_UNITY)])   # el de esta carpeta: el juego puede ser una copia de otro
+        man["asset"] = str(asset)
         UnityPy = _unitypy()
         if UnityPy is None or not asset.exists():
             continue
@@ -7146,6 +7376,22 @@ def reinyectar_unity(base: Path, args) -> int:
                         d = o.read()
                         d.m_Script = f.read_bytes().decode("utf-8", "surrogateescape")
                         d.save()
+                    elif "_textos" in e and e["_textos"][0][0][0] == "#guion":
+                        crudo = bytes(o.get_raw_data())
+                        sitios, nuevos_t = textos_guion_compilado(crudo), {}
+                        for (_, n), i in e["_textos"]:
+                            h = sitios[n][1] if n < len(sitios) else None
+                            if h not in (unicos.orig[i], unicos.puesto[i], unicos.actual[i]):
+                                raise ValueError("en su sitio hay otro texto (el juego ha cambiado)")
+                            if h != unicos.actual[i]:
+                                nuevos_t[sitios[n][0]] = unicos.actual[i]
+                        if not nuevos_t:
+                            ya += 1
+                            continue
+                        listo = poner_en_guion(crudo, nuevos_t)
+                        if [t for _, t in textos_guion_compilado(listo)] != [nuevos_t.get(pos, t) for pos, t in sitios]:
+                            raise ValueError("el guion no queda bien al cambiar el texto")
+                        o.set_raw_data(listo)
                     elif "_textos" in e:
                         tree, nodo = lector.leer(o)
                         hay = [_leer_en_arbol(tree, ruta) for ruta, _ in e["_textos"]]
@@ -7634,15 +7880,12 @@ def reinyectar_godot(base: Path, args) -> int:
             continue
         try:
             man = json.loads(mp.read_text(encoding="utf-8"))
-            pck = Path(man["asset"])
         except Exception:
             continue
         proyecto = mp.parent
-        junto = proyecto.with_name(proyecto.name[:-len(SUFIJO_GODOT)])   # el .pck que esta al lado de <juego>.pck_godot/ (el juego puede haberse movido de carpeta)
-        if junto.is_file():
-            if junto != pck:
-                man["asset"] = str(junto)
-                pck = junto
+        junto = proyecto.with_name(proyecto.name[:-len(SUFIJO_GODOT)])   # el .pck que esta al lado de <juego>.pck_godot/ (el juego puede haberse copiado o movido de carpeta)
+        pck = junto
+        man["asset"] = str(junto)
         previos = man.setdefault("inyectado", {})
         pendientes: dict[str, Path] = {}
         for bak in iter_files(proyecto, {".bak"}):
@@ -9386,7 +9629,7 @@ def main() -> None:
     global APAGAR_AL_TERMINAR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=DEFAULT_DIR)
-    ap.add_argument("--tipo", default="auto", choices=["auto", "utage", "tsvidiomas", "xunity", "renpy", "rpgmaker", "vntxt", "generico", "po", "naninovel", "naniloc", "godot"])
+    ap.add_argument("--tipo", default="auto", choices=["auto", "utage", "tsvidiomas", "xunity", "renpy", "rpgmaker", "vntxt", "generico", "po", "naninovel", "naniloc", "idiomas", "godot"])
     ap.add_argument("--imagenes", action="store_true", help="traducir tambien el texto dentro de las imagenes")
     ap.add_argument("--unity", default="auto", choices=["auto", "si", "no"],
                     help="extraer paquetes Unity (auto: solo si no hay textos sueltos)")

@@ -49,6 +49,12 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 - No se envían al modelo los nombres internos del programa (`Espacio.Tipo, Ensamblado, Version=...`). De los guiones compilados de Naninovel solo se saca el diálogo, y no se tocan los ajustes del motor.
 - En los juegos de Unity con `catalog.bin` (Addressables 2) también se quita la comprobación (CRC) de los paquetes traducidos, con copia y restauración.
 - En los juegos de Naninovel que ya traen documentos en español se respeta lo traducido y se completa solo lo que falta. Los documentos de otros idiomas no se tocan.
+- Al trabajar en la copia de un juego de Unity o Godot ya traducido no se toca el juego de la otra carpeta. `--restaurar` funciona también si la carpeta se ha movido o ha cambiado de nombre.
+- No se traducen los nombres de las animaciones de DragonBones y Spine: el juego los busca letra a letra. Si una versión anterior los cambió, `--restaurar texto` los devuelve.
+- Se abren los paquetes de Unity terminados en `.ab`.
+- Se traducen los diálogos de los guiones compilados de versiones antiguas de Naninovel y, si el juego no trae español, sus menús en inglés. Hay que poner el juego en inglés para verlo.
+- En los JSON que guardan cada frase en varios idiomas se traduce solo el inglés.
+- En Unity se protegen las variables con nombre, como `{Jugador}`.
 
 ### Seguridad
 

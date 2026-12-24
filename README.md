@@ -23,7 +23,7 @@ Las pruebas usan un Ollama simulado: comprueban que el programa no estropea los 
 | Ren'Py | `.rpy`, `.rpyc`, `.rpa` | Juego sintético, dos demos y un juego libres. No se ha jugado el resultado |
 | RPG Maker MV y MZ | `.json` | Juegos sintéticos y tres juegos libres (MV y MZ). No se ha jugado el resultado |
 | Godot | `.pck` | Paquetes sintéticos |
-| Unity | `.assets`, `.bundle`, `.unity3d`, `level0`, `mainData` | Paquetes sintéticos pequeños y la lectura de un juego de Unity 4.6 |
+| Unity | `.assets`, `.bundle`, `.unity3d`, `.ab`, `level0`, `mainData` | Paquetes sintéticos pequeños y la lectura de un juego de Unity 4.6 |
 | XUnity.AutoTranslator, Naninovel, Utage, `.po`, VN `.txt`, JSON | texto | Muestras sintéticas |
 | Texto en imágenes (`--imagenes`) | `.png` y otros | Imágenes sintéticas con RapidOCR. EasyOCR, sin probar |
 | `--vigilar` y `--apagar` | Windows | Sin probar |
@@ -101,6 +101,7 @@ El programa pide una traducción fiel, también en obras de ficción para adulto
 - El idioma de destino es siempre español de España.
 - No admite `.pck` cifrados ni incluidos dentro del `.exe`.
 - En los juegos de Unity con Addressables ajusta `catalog.json` y `catalog.bin`, pero no los catálogos comprimidos (`catalog.bundle`): avisa, y el juego puede rechazar los paquetes traducidos. Si no encuentra con seguridad un paquete en `catalog.bin`, no lo sustituye y termina con el código 3.
+- Si el juego trae cada texto en varios idiomas y ninguno es español, se traduce el inglés en su sitio: hay que poner el juego en inglés para ver la traducción.
 - En los juegos de Naninovel que ya traen español completa lo que falta en sus documentos: hay que elegir Spanish en los ajustes del juego para verlo.
 - En RPG Maker no traduce los comandos de plugin (código 357) ni los scripts.
 - El control de censura usa listas de palabras: puede dejar sin traducir alguna línea correcta. La propuesta queda en `fallos.log`.
