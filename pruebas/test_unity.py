@@ -98,8 +98,9 @@ def crear(tmp_path, ext=".unity3d"):
                       (114, mb, bytes(12) + b"\1\0\0\0" + bytes(12) + cad("Npc") + cad(FINE))])
     g = tmp_path / "juego"
     g.mkdir()
-    p = g / f"datos{ext}"
-    p.write_bytes(sf if ext == ".assets" else bundle(sf))
+    p = g / f"datos{ext}" if ext.startswith(".") else g / "Juego_Data" / ext     # level0: escena suelta, sin extension
+    p.parent.mkdir(exist_ok=True)
+    p.write_bytes(bundle(sf) if ext == ".unity3d" else sf)
     return g, p
 
 
@@ -133,7 +134,7 @@ def _reset():
     fo.reset()
 
 
-@pytest.mark.parametrize("ext", [".unity3d", ".assets"])
+@pytest.mark.parametrize("ext", [".unity3d", ".assets", "level0", "mainData"])
 def test_ida_y_vuelta(servidor, tmp_path, ext):
     g, p = crear(tmp_path, ext)
     original = p.read_bytes()

@@ -20,15 +20,15 @@ Las pruebas usan un Ollama simulado: comprueban que el programa no estropea los 
 
 | Motor o formato | Archivos | Cómo se ha probado |
 | --- | --- | --- |
-| Ren'Py | `.rpy`, `.rpyc`, `.rpa` | Juego sintético y dos demos libres de Ren'Py. No se ha jugado el resultado |
-| RPG Maker MV y MZ | `.json` | Juego sintético |
+| Ren'Py | `.rpy`, `.rpyc`, `.rpa` | Juego sintético, dos demos y un juego libres. No se ha jugado el resultado |
+| RPG Maker MV y MZ | `.json` | Juegos sintéticos y tres juegos libres (MV y MZ). No se ha jugado el resultado |
 | Godot | `.pck` | Paquetes sintéticos |
-| Unity | `.assets`, `.bundle`, `.unity3d` | Paquetes sintéticos pequeños |
+| Unity | `.assets`, `.bundle`, `.unity3d`, `level0`, `mainData` | Paquetes sintéticos pequeños y la lectura de un juego de Unity 4.6 |
 | XUnity.AutoTranslator, Naninovel, Utage, `.po`, VN `.txt`, JSON | texto | Muestras sintéticas |
 | Texto en imágenes (`--imagenes`) | `.png` y otros | Imágenes sintéticas con RapidOCR. EasyOCR, sin probar |
 | `--vigilar` y `--apagar` | Windows | Sin probar |
 
-El desarrollo se ha probado en Linux con Python 3.12 y 3.13. **En Windows todavía no se ha verificado.**
+El desarrollo se ha probado en Linux con Python 3.12 y 3.13. En Windows pasan las pruebas automáticas, que usan juegos sintéticos y un modelo simulado.
 
 ## Instalación
 
