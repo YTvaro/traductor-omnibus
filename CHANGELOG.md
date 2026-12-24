@@ -43,6 +43,8 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 - En los juegos en portugués ya no se toman por español las frases que se parecen en los dos idiomas.
 - Ya no se rechazan las traducciones que conservan un nombre compuesto («To-Do»), la sigla «IT» o un nombre protegido que también es una palabra inglesa.
 - Los dibujos de las fuentes de iconos ya no se toman por texto.
+- En Unity se traducen las frases que llevan una barra, como «24/7», o etiquetas como `<b>…</b>`. Antes se tomaban por rutas de archivo y se quedaban en inglés.
+- Si el modelo se salta una línea de un grupo, las demás ya no reciben la traducción de la línea de al lado: el grupo se repite línea a línea. Las que quedaron así en un juego traducido antes se rehacen una vez.
 - En las imágenes, se unen las líneas que el OCR parte en dos y se separan los botones cercanos.
 
 ### Seguridad

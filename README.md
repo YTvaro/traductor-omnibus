@@ -103,6 +103,7 @@ El programa pide una traducción fiel, también en obras de ficción para adulto
 - En los juegos de Unity con Addressables ajusta `catalog.json`, pero no los catálogos binarios o comprimidos (`catalog.bin`, `catalog.bundle`): avisa, y el juego puede rechazar los paquetes traducidos.
 - En RPG Maker no traduce los comandos de plugin (código 357) ni los scripts.
 - El control de censura usa listas de palabras: puede dejar sin traducir alguna línea correcta. La propuesta queda en `fallos.log`.
+- Si el modelo cambia de sitio las traducciones de un grupo, el programa lo detecta por la forma de las frases. En grupos muy pequeños o con frases muy parecidas puede no notarlo.
 - Una frase extranjera que deba conservarse entre etiquetas puede quedar pendiente.
 - `fallos.log` y los demás registros contienen textos y rutas. Revísalos antes de compartirlos.
 

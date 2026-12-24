@@ -162,6 +162,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -2336,6 +2337,47 @@ def cache_sospechosa(k: str, v: str) -> bool:
     return bool(re.search(r"\b(?:[Oo]kay|[Yy]eah)\b", v))
 
 
+def _coste_pareja(o: str, t: str) -> float:
+    """Lo mal que casan un original y una traduccion por su forma: longitud, signos, nombres, cifras y raices parecidas."""
+    def raices(x: str) -> set[str]:
+        return {w[:4].lower() for w in re.findall(r"[^\W\d_]{4,}", x)}
+
+    largo = len(o) + 1.2 * len(CJK_RE.findall(o))   # el japones y el chino dicen lo mismo con menos letras
+    c = min(1.5, 1.6 * abs(math.log((largo + 8) / (len(t) + 8) * 1.04)))
+    c += 0.6 * (("?" in o or "\uff1f" in o) != ("?" in t)) + 0.35 * (("!" in o or "\uff01" in o) != ("!" in t))
+    c += 0.4 * (("..." in o or "\u2026" in o) != ("..." in t or "\u2026" in t))
+    no = set(re.findall(r"(?<=[a-z,'] )[A-Z][a-z]{2,}|\d+", o))
+    nt = set(re.findall(r"\b[A-Z][a-z]{2,}\b|\d+", t))
+    return c - 0.9 * min(2, len(no & nt)) + 0.4 * min(2, len(no - nt)) - 0.35 * min(3, len(raices(o) & raices(t)))
+
+
+# Lo que cuesta suponer un desfase. En un lote es menor: una falsa alarma solo gasta unos segundos.
+CAMBIO_LOTE, CAMBIO_CACHE = 0.7, 2.2
+
+
+def desplazadas(origs: list[str], trads: list[str], cambio: float = CAMBIO_CACHE) -> list[int]:
+    """Posiciones cuya traduccion es en realidad la de la linea siguiente o la anterior. El modelo se salta a veces una entrada
+    del lote y todas las que siguen quedan corridas: cada una es buen castellano, y ninguna otra comprobacion lo nota.
+    Busca el desfase (0, +1 o -1) que mejor explica cada tramo."""
+    n, desfases = len(origs), (0, 1, -1)
+    coste = {e: (0.0 if e == 0 else cambio) for e in desfases}
+    camino: list[dict[int, int]] = []
+    for i in range(n):
+        previo, coste, paso = coste, {}, {}
+        for e in desfases:
+            q = min(desfases, key=lambda x: previo[x] + (cambio if x != e else 0))
+            c = _coste_pareja(origs[i + e], trads[i]) if 0 <= i + e < n else 1.2
+            paso[e], coste[e] = q, previo[q] + (cambio if q != e else 0) + c
+        camino.append(paso)
+    e = min(desfases, key=lambda x: coste[x])
+    res = []
+    for i in range(n - 1, -1, -1):
+        if e:
+            res.append(i)
+        e = camino[i][e]
+    return res[::-1]
+
+
 class Ctx:
     """Estado compartido: traductor, cache persistente (texto original -> traduccion), memoria y log."""
 
@@ -2355,6 +2397,8 @@ class Ctx:
         # La cache de ejecuciones anteriores puede guardar como "buenas" lineas que las reglas actuales rechazan
         # (inglés devuelto tal cual, tartamudeo en inglés, chino colado, Okay/yeah): se quitan para que se rehagan.
         malas = [k for k, v in self.cache.items() if cache_sospechosa(k, v)]
+        corridas = self._corridas(set(malas))
+        malas += corridas
         # traduccion mala -> su ingles: el archivo ya trae la traduccion mala escrita, y sin el ingles no se podria rehacer
         self.purgadas: dict[str, str] = {self.cache[k]: k for k in malas if self.cache[k] != k}
         veces = Counter(self.cache.values())
@@ -2362,8 +2406,10 @@ class Ctx:
             v = self.cache.pop(k)
             if veces[v] > 1:   # la misma frase es la traduccion de varios originales ("10 monedas" de 100 y de 10): no se
                 self.purgadas.pop(v, None)   # puede saber cual era; se recupera por su posicion en la copia .bak
-        if malas:
-            print(f"Cache: {len(malas)} traducciones dudosas descartadas para rehacerlas.")
+        if len(malas) > len(corridas):
+            print(f"Cache: {len(malas) - len(corridas)} traducciones dudosas descartadas para rehacerlas.")
+        if corridas:
+            print(f"Cache: {len(corridas)} frases podian llevar la traduccion de la frase de al lado: se rehacen.")
         self.cache.update(mem.propias)  # tus correcciones mandan sobre cualquier traduccion automatica
         self.values = set(self.cache.values())
         self.log: list[str] = []
@@ -2390,6 +2436,45 @@ class Ctx:
             except Exception:
                 self.intentos = {}
         self.rendidos = {k for k, n in self.intentos.items() if n >= MAX_INTENTOS}
+
+    def _corridas(self, ya: set[str]) -> list[str]:
+        """Traducciones corridas que dejo una ejecucion anterior. La cache guarda el orden en que se tradujo, que es el de la
+        historia. Se rehacen con sus vecinas (los bordes del tramo no se ven bien) y una sola vez cada una. corridas.json guarda
+        lo pendiente por si se corta el programa: en el archivo del juego ya esta escrita la frase equivocada."""
+        self._marca_corridas = self.base / ESTADO_DIR / "corridas.json"
+        try:
+            d = json.loads(self._marca_corridas.read_text(encoding="utf-8"))
+            self.corridas_hechas, self.rehacer = set(d["hechas"]), set(d["pendientes"]) - set(self.mem.propias)
+        except Exception:
+            self.corridas_hechas, self.rehacer = set(), set()
+        self.corridas_vistas: set[str] = set()
+        pares = [(k, v) for k, v in self.cache.items() if isinstance(v, str) and k != v and len(k) < 600]
+        malas = desplazadas([k for k, _ in pares], [v for _, v in pares])
+        cerca = sorted({j for i in malas for j in range(max(0, i - 2), min(len(pares), i + 3))})
+        res = [k for k in (pares[j][0] for j in cerca)
+               if k not in ya and k not in self.mem.propias and self._clave_texto(k) not in self.corridas_hechas]
+        if res:
+            self.rehacer |= set(res)
+            self._guardar_corridas()
+        return res
+
+    def _guardar_corridas(self) -> None:
+        if getattr(self.args, "dry_run", False):
+            return
+        try:
+            self._marca_corridas.parent.mkdir(exist_ok=True)
+            escritura_atomica(self._marca_corridas, json.dumps(
+                {"hechas": sorted(self.corridas_hechas), "pendientes": sorted(self.rehacer)}, ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            pass
+
+    def cerrar_corridas(self) -> None:
+        """Al terminar sin cortes: lo ya rehecho y escrito en sus archivos no se vuelve a mirar."""
+        listas = {k for k in self.rehacer & self.corridas_vistas if k in self.cache}
+        if listas:
+            self.corridas_hechas |= {self._clave_texto(k) for k in listas}
+            self.rehacer -= listas
+            self._guardar_corridas()
 
     @staticmethod
     def _clave_texto(t: str) -> str:
@@ -2733,6 +2818,12 @@ def traducir_items(ctx: Ctx, items: list[tuple[int, str]], fmt: Fmt, get_ctx, no
                 [t for _, t in grupo] + antes + despues + [h for h in hablantes if h], hablantes)
             res = tr.lote({str(x): p[0] for x, p in enumerate(preps)}, antes, despues, TEMPS[0], guia)
             utiles = [x for x, p in enumerate(preps) if p[0].strip()]
+            con = [x for x in utiles if isinstance(res.get(str(x)), str)]
+            falta = 0 < len(con) < len(utiles) and len(con) < 3   # pocas para compararlas, y el modelo se ha saltado alguna
+            if falta or (len(con) >= 3 and desplazadas([preps[x][0] for x in con], [res[str(x)] for x in con], CAMBIO_LOTE)):
+                res = {}   # el modelo se ha saltado una entrada y ha corrido las demas: este lote se hace linea a linea
+                ctx.log.append(f"{nombre}\tnota: grupo de {len(utiles)} lineas con las traducciones quiza corridas, repetido linea a linea "
+                               f"(aceptado)\t{grupo[0][1][:100]}")
             directos = sum(1 for x in utiles
                            if motivo_invalido(preps[x][0], preps[x][1], limpiar_salida(preps[x][0], res.get(str(x))), fmt) is None)
             ctx.ajustar_lote(directos, len(utiles))
@@ -3084,7 +3175,7 @@ CONTROL_UNITY_RE = re.compile(r"Mouse (?:ScrollWheel|X|Y)|Horizontal|Vertical|Fi
 TIPO_NET_RE = re.compile(r"[A-Za-z_][\w+`]*(?:\.[\w+`]+)*(?:\[.*\])?, ?(?:Assembly-CSharp[\w-]*|UnityEngine[\w.]*|Unity\.[\w.]+|mscorlib|"
                          r"netstandard)(?:, .*)?|[A-Za-z_][\w+`]*(?:\.[\w+`]+)+(?:\[.*\])?, ?System[\w.]*|[\w.+`]+, ?[\w.-]+, ?Version=.*")
 TEXTOS_REFS = "mono_refs.gz"   # en <paquete>_omnibus: en que objetos va cada texto de mono/_textos_*.json
-FILTRO_MONO = 7  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
+FILTRO_MONO = 8  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
 
 
 def _campo(ruta: list) -> str:
@@ -3097,6 +3188,32 @@ def _es_dato_interno(clave, texto: str) -> bool:
                 or (CAMPO_CONTROL_RE.search(str(clave)) and CONTROL_UNITY_RE.fullmatch(texto.strip())))
 
 
+ETIQUETA_RE = re.compile(r"</?[A-Za-z#][^<>]*>")
+ARCHIVO_RE = re.compile(r"\.(?:png|jpg|ogg|wav|mp3|prefab|asset|unity)\b", re.I)
+PALABRA_FRASE_RE = re.compile(r"(?<![\w/\\])(?:the|a|an|you|your|you're|to|is|are|was|it|its|it's|and|or|but|i|i'm|i've|my|me|this|that|"
+                              r"what|for|of|on|in|at|have|has|we|be|do|can|will|with|if|so|not|from|by|they|their|them|all|some|more)"
+                              r"(?![\w/\\])", re.I)
+
+
+def parece_ruta(t: str, rotulo: bool = False) -> bool:
+    """Ruta de archivo o de escena, que no se debe traducir. Una barra sola no basta: hay frases con '24/7', con etiquetas
+    (<b>...</b>) o con un salto escrito como \\n. rotulo: el campo es un texto en pantalla, donde 'On/Off' no es una ruta."""
+    t = t.strip()
+    if re.match(r"(?:[A-Za-z]:)?[\\/]|\w+://|(?:Assets|Resources|Packages)[\\/]", t):
+        return True
+    s = ETIQUETA_RE.sub(" ", t)
+    s = re.sub(r"\\r\\n|\\[rnt](?![a-z])|(?<=[.!?] )/n\b", " ", s)
+    s = re.sub(r"(?<![\w/\\])\d+/\d+(?![\w/\\])", "0", s).strip()   # '24/7', '1/2'
+    if not re.search(r"[\\/]", s) and not ARCHIVO_RE.search(s):
+        return False
+    if re.search(r"\.\w{2,6}$", s) and (ARCHIVO_RE.search(s) or len(re.findall(r"[\\/]", s)) > 1):
+        return True
+    if re.search(r"[\u3002\uff01\uff1f]", s) or (len(s.split()) >= 5 and len({w.lower() for w in PALABRA_FRASE_RE.findall(s)}) >= 2):
+        return False   # una frase
+    lado = r"[A-Z][A-Za-z']*(?: [A-Za-z']+)?"
+    return not (rotulo and re.fullmatch(lado + " ?/ ?" + lado, s))
+
+
 # ---------- Unity MonoBehaviour: se exporta como lista [{"p": ruta en el arbol, "english": texto}] (formato Utage)
 def candidatos_mono(tree) -> list[tuple[list, str]]:
     """Cadenas del arbol de un MonoBehaviour que parecen frases en ingles/japones (ruta, texto)."""
@@ -3106,15 +3223,15 @@ def candidatos_mono(tree) -> list[tuple[list, str]]:
         if not isinstance(v, str) or k in ("m_Name", "m_Script", "m_PathName") or _es_dato_interno(k, v):
             return False
         t = v.strip()
-        if re.search(r"[\\/]|\.(png|jpg|ogg|wav|mp3|prefab|asset|unity)\b", t, re.I):
-            return False
         campo_texto = str(k).lower() in CLAVES_TEXTO_UI
+        if parece_ruta(t, k == "m_text" or (campo_texto and " / " in t)):
+            return False
         if CJK_RE.search(t):  # el japones no lleva espacios: 'Resultados' se escribe 獲得ゴールド
             return (campo_texto and len(t) == 2) or (len(t) >= 3 and necesita_traduccion(t, FMT_UTAGE))
         if len(t) >= 6 and " " in t:
             return necesita_traduccion(t, FMT_UTAGE)
         # palabra suelta (Close, Cancel, Back...) solo si esta en un campo de texto de interfaz
-        return campo_texto and len(t) >= 3 and re.fullmatch(r"[A-Za-z][A-Za-z' !?.:\-]*", t) is not None
+        return campo_texto and len(t) >= 3 and re.fullmatch(r"[A-Za-z][A-Za-z' !?.:/\-]*", t) is not None
 
     def walk(n, ruta, clave=""):
         if isinstance(n, dict):
@@ -5434,7 +5551,8 @@ def procesar_archivo(path: Path, handler, raw: bytes | None, ctx: Ctx, idx: int,
         try:
             pb = handler.parse(bak.read_bytes(), bak)
             if pb is not None and len(pb.textos) == len(originales):
-                originales = [o if (o != t and cache_sospechosa(o, t)) else t for t, o in zip(originales, pb.textos)]
+                originales = [o if (o in ctx.rehacer and c != o) or (o != t and cache_sospechosa(o, t)) else t
+                              for t, o, c in zip(originales, pb.textos, crudo)]
         except Exception:
             pass
     sustituidas = {i for i, (a, b) in enumerate(zip(originales, crudo)) if a != b}
@@ -5442,6 +5560,8 @@ def procesar_archivo(path: Path, handler, raw: bytes | None, ctx: Ctx, idx: int,
     ETIQ.ver(handler.nombre, originales, fmt)   # aprende las etiquetas que aun no conoce (antes de enmascarar)
     hechos = getattr(parsed, "hechos", ())
     quien = getattr(parsed, "quien", None) or None
+    if ctx.rehacer:
+        ctx.corridas_vistas.update(ctx.rehacer.intersection(originales))
     ctx.anotar_nombres(originales, fmt)
     pend = [(i, t) for i, t in enumerate(originales) if i not in hechos and ctx.pendiente(t, fmt)]
     if ctx.rendidos:
@@ -5477,9 +5597,9 @@ def procesar_archivo(path: Path, handler, raw: bytes | None, ctx: Ctx, idx: int,
     nuevos = [actual(i) for i in range(len(originales))]
     for i in sustituidas:   # el ingles recuperado no se pudo traducir: la linea se queda como estaba en el archivo
         if nuevos[i] == originales[i]:
-            if (CONF["estricto"] and problemas_graves(originales[i], crudo[i])
+            if (CONF["estricto"] and (originales[i] in ctx.rehacer or problemas_graves(originales[i], crudo[i]))
                     and fallos.get(originales[i], MOTIVO_RED) != MOTIVO_RED):
-                devueltas += 1   # salvo que lo escrito cambie cifras, honorificos o censure: entonces manda el original
+                devueltas += 1   # salvo que lo escrito cambie cifras, honorificos, censure o sea de otra linea: manda el original
                 continue
             nuevos[i] = originales[i] = crudo[i]
     actualizar_cola(ctx, originales, actual, fmt, quien)
@@ -9425,6 +9545,8 @@ def main() -> None:
             except OSError:
                 pass
 
+    if not (dry or interrumpido or ollama_caido or args.repasar):
+        ctx.cerrar_corridas()
     try:
         n_desc = informe_desconocidos(base, {x[0] for x in archivos_texto(base, args)}, extra) if not dry else 0
     except Exception:
