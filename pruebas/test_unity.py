@@ -1,6 +1,7 @@
 """Unity de extremo a extremo con un paquete SINTETICO, construido aqui byte a byte (ningun contenido de Unity ni de un juego).
 Necesita UnityPy; si no esta instalado, se salta."""
 import hashlib
+import io
 import json
 import struct
 import sys
@@ -107,9 +108,14 @@ def pedidas():
     return sum(1 for p in fo.Estado.peticiones if p.get("prompt"))
 
 
+def abrir(p):
+    """Desde una copia en memoria: UnityPy no cierra el archivo que abre, y en Windows el traductor no podria sustituirlo."""
+    return UnityPy.load(io.BytesIO(p.read_bytes()))
+
+
 def leer(p):
     res = {}
-    for o in UnityPy.load(str(p)).objects:
+    for o in abrir(p).objects:
         t = o.read_typetree()
         res[t["m_Name"]] = t.get("m_Script") if o.type.name == "TextAsset" else t.get("dialogueText")
     return res
@@ -188,7 +194,7 @@ def crear_doble(tmp_path, a, b):
 
 def por_parte(p):
     res = {}
-    for o in UnityPy.load(str(p)).objects:
+    for o in abrir(p).objects:
         t = o.read_typetree()
         res[o.assets_file.name] = json.loads(t["m_Script"])["rows"][0]["english"] if o.type.name == "TextAsset" else (
             t["dialogueText"], t["m_TargetAssemblyTypeName"])
