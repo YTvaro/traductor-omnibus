@@ -37,6 +37,12 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 - En Unity se leen los objetos que guardan sus frases en listas, como los diálogos de algunos juegos. Antes se quedaban enteros en inglés.
 - En Unity ya no se traducen los campos que guardan direcciones internas o la lista de contenido desbloqueado.
 - Las palabras de los menús, como «Skirt» o «Pants», ya no se toman por nombres propios. Las líneas que quedaron así se rehacen una vez. Un nombre que solo salga en menús se puede proteger con `proteger.txt` o el glosario.
+- En Unity se leen también las escenas guardadas en archivos sueltos, como `level0` o `mainData`.
+- En Unity ya no se traducen los nombres de los controles, como `Mouse ScrollWheel`.
+- En RPG Maker se traducen las palabras que el motor trae de serie, como «Defense», «Agility» o «M.Attack». Si un personaje se llama así, ponlo en `proteger.txt`.
+- En los juegos en portugués ya no se toman por español las frases que se parecen en los dos idiomas.
+- Ya no se rechazan las traducciones que conservan un nombre compuesto («To-Do»), la sigla «IT» o un nombre protegido que también es una palabra inglesa.
+- Los dibujos de las fuentes de iconos ya no se toman por texto.
 - En las imágenes, se unen las líneas que el OCR parte en dos y se separan los botones cercanos.
 
 ### Seguridad

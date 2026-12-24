@@ -11,7 +11,7 @@ Uso basico:
     python traductor_omnibus.py --tipo renpy --solo script --muestra 8     # un motor / un archivo, ver que detecta
 
 FASE 1 Extraccion: .zip (zipfile), .rpa de Ren'Py (unrpa -mp game archivo.rpa) y paquetes Unity
-        (*.assets / *.bundle / *.unity3d con UnityPy: TextAsset, MonoBehaviour y, con --imagenes, Texture2D).
+        (*.assets / *.bundle / *.unity3d y las escenas sueltas level0, mainData... con UnityPy: TextAsset, MonoBehaviour y, con --imagenes, Texture2D).
 FASE 2 Texto (se detecta solo, o con --tipo): Unity JSON "english" (Utage), XUnity .txt (Original=Traduccion),
         Ren'Py .rpy, RPG Maker MV/MZ .json (dialogos 401/405/102/101, nombre del mapa, nombres/descripciones/mensajes de la
         base de datos y System.json: titulo, moneda y terminos de menus y combate) y VN .txt (index/hablante).
@@ -222,6 +222,7 @@ MAX_ZIP_ENTRADAS = 200_000   # archivos dentro de un .zip
 SKIP_DIRS = {ESTADO_DIR, MEM_DIR, ".vn_estado", "__pycache__", ".git", "node_modules", ".godot", ".import"}
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 UNITY_EXTS = {".assets", ".bundle", ".unity3d"}
+ESCENA_UNITY_RE = re.compile(r"level\d+|mainData|globalgamemanagers")   # paquetes de Unity sin extension, en <juego>_Data
 GODOT_TEXTO_EXTS = {".gd", ".tscn", ".tres"}   # Godot: dialogos (.gd) y textos de interfaz (.tscn/.tres)
 EXTS_TEXTO = {".json", ".txt", ".rpy", ".po"} | GODOT_TEXTO_EXTS
 PAQUETES_EXTS = UNITY_EXTS | {".pck"}   # paquetes grandes: se restauran con --restaurar y nunca se leen enteros al arrancar
@@ -349,6 +350,10 @@ NO_TEXTO_RE = re.compile(
     r"v?\d+(?:\.\d+){1,3}|[\d:.,/%+\-x ]+|"
     # poses de sprites (will.Think, alex.B-Think), tipos de Unity (UnityEngine.UI.X, Unity.Y) y PascalCase (HesListening)
     r"[A-Za-z_]\w*(?:\.[\w\-]+)+(?:\s*,\s*[A-Za-z_]\w*(?:\.[\w\-]+)+)*|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+)")
+# Terminos de serie de RPG Maker que parecen codigo ('M.Attack') o castellano ('SE Volume')
+TERMINOS_RPGM = {"M.Attack", "M.Defense", "SE Volume"}
+# Trazado de un dibujo SVG (fuentes de iconos: 'M938.667 469.333h-170.667c-18.731 0...'): letras de orden y numeros
+TRAZADO_RE = re.compile(r"[Mm]\s*-?[\d.][\d\s.,+\-eMmZzLlHhVvCcSsQqTtAa]{10,}")
 LOREM_RE = re.compile(r"\s*lorem ipsum\b", re.I)
 CMD_NANI_RE = re.compile(r"\s*@\w+(?:\s|$)")  # comandos de guion de Naninovel (@hideUI X @goto Y): jamas se traducen
 ESTUT_ORIG_RE = re.compile(r"^([A-Za-z])-\1", re.I)  # tartamudeo del original: I-I, S-Shut, W-Wait
@@ -439,7 +444,10 @@ PALABRAS_LATINAS = {
     "de": set("der die das und ist nicht ich wir ihr mit für auf ein eine einen auch aber wenn nein danke bitte noch nur "
               "wird werden kann habe hab mir dir uns euch dich mich sein sind war doch schon immer".split()),
     "pt": set("não você vocês uma são obrigado obrigada muito também então isso nós ele pra ainda tudo bem sim olá meu "
-              "minha seu sua estou fazer quando".split()) - {"bem"},
+              "minha seu sua estou fazer quando é já lá só há até ao aos foi foram fui mais nem sem onde quem agora então "
+              "nossa nosso dele dela deles delas essa esses essas isto aquele aquela ter tem têm tenho temos tinha vai vão vou "
+              "posso muita muitos muitas bom boa noite melhor mulher homem lhe eu estão eram outra outro queria preciso às pela "
+              "num numa seus suas meus minhas nossos".split()) - {"bem", "preciso"},
     "it": set("il gli è sono anche questo questa grazie ciao cosa perché sei ho hai della nel sul alla degli dei "
               "non niente sempre ancora però molto".split()) - {"cosa"},
     "tr": set("bir bu ben sen için değil evet hayır çok ama neden nasıl şimdi bugün yok var olarak kadar gibi".split()),
@@ -463,6 +471,8 @@ def idioma_latino(texto: str) -> tuple[str, int] | None:
     mejor: tuple[str, int] | None = None
     for cod, conj in PALABRAS_LATINAS.items():
         n = sum(1 for w in palabras if w in conj)
+        if cod == "pt":
+            n += min(2, len(re.findall(r"[ãõ]", texto.lower())))   # una sola ya basta: el castellano no las usa
         if cod in RASGOS_LATINOS:
             n += min(2, len(RASGOS_LATINOS[cod].findall(texto.lower())) // 2)
         if n and (mejor is None or n > mejor[1]):
@@ -878,7 +888,9 @@ def necesita_traduccion(texto: str, fmt: Fmt) -> bool:
         # 'OK', 'HP', 'No' no se traducen, pero un texto CJK corto SI es texto de juego (攻撃, 装備, はい, 你好, 공격): son
         # las etiquetas de menu mas comunes. Solo se descartan los efectos de sonido sueltos (ッ, ー, ～).
         return bool(cjk_real(limpio))
-    if LOREM_RE.match(limpio) or CMD_NANI_RE.match(limpio):
+    if fmt is FMT_RPGM and limpio in TERMINOS_RPGM:
+        return True
+    if LOREM_RE.match(limpio) or CMD_NANI_RE.match(limpio) or TRAZADO_RE.fullmatch(limpio):
         return False
     if COND_RE.fullmatch(limpio) and not CJK_RE.search(limpio):
         return False
@@ -908,6 +920,22 @@ def necesita_traduccion(texto: str, fmt: Fmt) -> bool:
     if all(ONOMATOPEYA_RE.fullmatch(w) for w in re.findall(r"[^\W\d_]+", limpio)):
         return False
     return True
+
+
+# Palabras castellanas que no existen en portugues: la linea ya esta traducida
+ES_NO_PT_RE = re.compile(r"(?<![\w-])(?:el|los|las|un|una|unos|unas|y|del|al|en|con|muy|pero|hay|mi|mis|tus?|sus?|yo|tú|él|ella|ellos|"
+                         r"ellas|lo|le|les|es|eres|soy|fue|qué|quién|cómo|dónde|cuándo|más|ya|hasta|sin|esto|eso|hacia|tiene|puede|"
+                         r"\w+ci[oó]n|\w+ciones|\w+(?:aron|ieron|aban|ían))(?![\w-])", re.I)
+
+
+def portugues_dudoso(texto: str, fmt: Fmt) -> bool:
+    """En un juego que esta en portugues: la linea no tiene nada que sea solo castellano, asi que sigue sin traducir ('de passar por
+    esse caminho.'). Suelta pareceria castellano, porque los dos idiomas comparten muchas palabras."""
+    limpio = fmt.sin(texto).strip()
+    if len(limpio) <= 2 or re.search(r"[¿¡ñÑ]", limpio) or ES_NO_PT_RE.search(limpio):
+        return False
+    return not (NO_TEXTO_RE.fullmatch(limpio) or COND_RE.fullmatch(limpio) or parece_ininteligible(limpio)
+                or all(ONOMATOPEYA_RE.fullmatch(w) for w in re.findall(r"[^\W\d_]+", limpio)))
 
 
 def _sin_acentos(t: str) -> str:
@@ -2221,6 +2249,19 @@ _ROMANO_PREV_RE = re.compile(r"(?:cap[ií]tulo|parte|acto|tomo|volumen|libro|fas
 _PALABRAS_TITULO = {"the", "of", "and", "in", "on", "at", "to", "for"}
 
 
+# 'To-Do', 'Check-In': nombre compuesto copiado del original. 'IT' en mayusculas es la sigla; las demas mayusculas ('NOT') son enfasis
+_COPIABLE_RE = re.compile(r"(?<![\w-])(?:[A-Z][A-Za-z]+(?:-[A-Z][A-Za-z]+)+|IT)(?![\w-])")
+
+
+def sin_nombres(k: str, v: str) -> tuple[str, str]:
+    """Quita de los dos textos los nombres protegidos y los compuestos que se conservan a proposito."""
+    copiados = {n for n in _COPIABLE_RE.findall(k) if n in v} | {p for p in PROTEGIDOS if p in k and p in v}
+    if not copiados or k.strip() in copiados or (k.isupper() and copiados == {"IT"}):
+        return k, v
+    rx = re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, sorted(copiados, key=len, reverse=True))) + r")(?![\w-])")
+    return rx.sub(" ", k), rx.sub(" ", v)
+
+
 def mezcla_ingles_en_castellano(k: str, v: str) -> bool:
     """Traduccion a medias: palabras inglesas COPIADAS del original entre castellano ('Recuerdo that bastante bien',
     'I No tenia ni idea', 'My pobre...'). Pasaba cuando una etiqueta (\\ithat\\i) tragaba la palabra y el modelo no la veia."""
@@ -2268,7 +2309,7 @@ def trozo_copiado(k: str, v: str) -> bool:
 
 def linea_a_medias(k: str, v: str) -> bool:
     """El mismo criterio al aceptar una traduccion y al revisar la cache: lo que se guarda hoy no se descarta manana."""
-    return trozo_copiado(k, v) or mezcla_ingles_en_castellano(k, v)
+    return trozo_copiado(k, v) or mezcla_ingles_en_castellano(*sin_nombres(k, v))
 
 
 def cache_sospechosa(k: str, v: str) -> bool:
@@ -2326,6 +2367,7 @@ class Ctx:
         self.cache.update(mem.propias)  # tus correcciones mandan sobre cualquier traduccion automatica
         self.values = set(self.cache.values())
         self.log: list[str] = []
+        self.portugues = False   # el juego esta en portugues (inferir_generos): pista para las lineas dudosas
         self.nota_rechazo = int(mem.ajustes.get("rechazos", {}).get(args.model, 0) or 0) >= 3
         self._inv: dict[str, str] | None = None
         self._por_nucleo: dict[str, str] | None = None  # texto sin espacios de los extremos -> su traduccion
@@ -2413,7 +2455,8 @@ class Ctx:
                 self._por_nucleo.setdefault(nk, nv)
 
     def sin_traducir(self, t: str, fmt: Fmt) -> bool:
-        return (t not in self.cache and t not in self.values and necesita_traduccion(t, fmt)
+        return (t not in self.cache and t not in self.values
+                and (necesita_traduccion(t, fmt) or (self.portugues and portugues_dudoso(t, fmt)))
                 and not self.mem.es_nombre_puro(fmt.sin(t)))
 
     def rendido(self, t: str) -> bool:
@@ -2832,6 +2875,11 @@ def iter_files(base: Path, exts: set[str]) -> list[Path]:
     return res
 
 
+def es_paquete_unity(p: Path) -> bool:
+    """Paquete de Unity: por su extension o, si es una escena suelta (level0, mainData), por su nombre y su carpeta."""
+    return p.suffix.lower() in UNITY_EXTS or (ESCENA_UNITY_RE.fullmatch(p.name) is not None and p.parent.name.endswith("_Data"))
+
+
 def es_archivo_propio(p: Path, base: Path) -> bool:
     return p.parent == base and p.name.lower() in ARCHIVOS_PROPIOS
 
@@ -3029,10 +3077,14 @@ CLAVES_TEXTO_UI = {"m_text", "text", "label", "title", "message", "description",
 # Tampoco las direcciones de Addressables ni las listas de lo desbloqueado: el juego las compara letra a letra.
 CLAVES_INTERNAS_RE = re.compile(r"(?:AssemblyTypeName|AssemblyQualifiedName|AssemblyName)$|^m_(?:MethodName|TypeName)$|"
                                 r"\wAddress(?:es)?$|Addressables?$|Unlocks$", re.I)
+# Controles del Input Manager de Unity: 'scrollAxisName' = 'Mouse ScrollWheel'. Traducidos, el juego no encuentra el control
+CAMPO_CONTROL_RE = re.compile(r"(?:Axis|AxisName|ButtonName)$", re.I)
+CONTROL_UNITY_RE = re.compile(r"Mouse (?:ScrollWheel|X|Y)|Horizontal|Vertical|Fire\d|Jump|Submit|Cancel|Window Shake [XY]|"
+                              r"Debug (?:Horizontal|Vertical|Previous|Next|Validate|Persistent|Reset|Multiplier)|Enable Debug Button \d")
 TIPO_NET_RE = re.compile(r"[A-Za-z_][\w+`]*(?:\.[\w+`]+)*(?:\[.*\])?, ?(?:Assembly-CSharp[\w-]*|UnityEngine[\w.]*|Unity\.[\w.]+|mscorlib|"
                          r"netstandard)(?:, .*)?|[A-Za-z_][\w+`]*(?:\.[\w+`]+)+(?:\[.*\])?, ?System[\w.]*|[\w.+`]+, ?[\w.-]+, ?Version=.*")
 TEXTOS_REFS = "mono_refs.gz"   # en <paquete>_omnibus: en que objetos va cada texto de mono/_textos_*.json
-FILTRO_MONO = 6  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
+FILTRO_MONO = 7  # version del filtro: si sube, se vuelve a exportar el texto de los paquetes ya exportados
 
 
 def _campo(ruta: list) -> str:
@@ -3041,7 +3093,8 @@ def _campo(ruta: list) -> str:
 
 
 def _es_dato_interno(clave, texto: str) -> bool:
-    return bool(CLAVES_INTERNAS_RE.search(str(clave)) or TIPO_NET_RE.fullmatch(texto.strip()))
+    return bool(CLAVES_INTERNAS_RE.search(str(clave)) or TIPO_NET_RE.fullmatch(texto.strip())
+                or (CAMPO_CONTROL_RE.search(str(clave)) and CONTROL_UNITY_RE.fullmatch(texto.strip())))
 
 
 # ---------- Unity MonoBehaviour: se exporta como lista [{"p": ruta en el arbol, "english": texto}] (formato Utage)
@@ -4580,6 +4633,22 @@ NO_NOMBRES = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
               "Confirm", "Reset", "Default", "Volume", "Cache", "Data", "Settings", "Options", "Config", "Yes", "No", "Next",
               "Skip", "Auto", "Log", "Menu", "Title", "Wha", "Whoa", "Huh", "Hey", "Hmm", "Ugh", "Ah", "Oh", "Um", "Uh",
               "Eh", "Wow", "Nngh", "Ngh", "Haa", "Hah", "Fufu", "Kya", "Hnn", "Nn", "Mmm"}
+# Palabras de la base de datos que RPG Maker trae de serie. Las descripciones las repiten con mayuscula ('[General Equipment]',
+# 'Increases Defense') y parecian nombres propios. Solo se usa en juegos de RPG Maker
+VOCAB_RPGM = set("""Accessories Accessory Adventurer Agility Ailment Allows Always Antidote Armor Armors Attack Autosave Axe Bandana
+    Bangle Bardiche Battle Bell Below Blade Blind Blindness Block Body Bow Breastplate Brigandine Bronze Buckler Buy Cancel Cannot
+    Cap Cestus Chainmail Charge Charm Circlet Claw Clear Cloak Cloth Clothing Coif Command Completely Confusion Continue Cost
+    Cotton Counter Crossbow Cures Current Dagger Damage Darkness Dash Dead Decreaser Decreases Defense Dispel Double Drop Durable
+    Earth Elemental Elixir Encounter Encounters End Enemy Enhancement Equip Equipment Escape Evasion Falchion Feathered Fight File
+    Fire Flail Force Formation Full Game General Glove Gold Guard Gun Halberd Half Halves Hand Hard Hat Head Heavy Helm Helmets
+    Herb Hide Hit However Ice Immortal Increase Increaser Increases Iron Item Items Key Knife Large Leather Level Light Linen Long
+    Luck Lucky Machete Magic Magical Max Mental Miss Mithril Money Morning New Next Optimize Optional Options Paralysis Party
+    Piercing Pointed Poison Possession Potion Power Prevents Protect Provoke Rage Raises Rate Recovery Reduce Reflection
+    Regeneration Remember Removes Reserved Resistance Restores Ring Robe Rod Round Save Sell Sharpens Shield Shields Short Shot
+    Silence Silk Silver Skill Skills Slash Sleep Small Spear Special Specialty Spectacles Speed Spiked Staff Star State Status
+    Stimulant Stone Stun Super Sword Tanned Target There Thunder Title Touch Turban Usable Vest Volume Wand Warning Water Weapon
+    Weapons Which Whip Wind Wooden Earth-type Fire-type Ice-type Thunder-type Water-type Wind-type Light-type
+    Darkness-type""".split())
 SUJ_FEM = re.compile(r"\b(?:she|herself)\b", re.I)
 SUJ_MASC = re.compile(r"\b(?:he|himself)\b", re.I)
 HABLAR_RE = re.compile(r"\b(?:said|says|told|tell|asked|asks|thought|thinks|think|knew|know|knows|wonder\w*|that|if|whether|"
@@ -4600,9 +4669,11 @@ def es_rotulo(t: str) -> bool:
 
 def rehacer_exnombres(ctx: Ctx, ex: set[str]) -> int:
     """Las versiones anteriores tomaban por nombres propios palabras corrientes de los rotulos y obligaban a dejarlas en ingles.
-    Esas traducciones se descartan para rehacerlas, una sola vez por juego: alguna puede estar bien y volver a salir igual."""
+    Esas traducciones se descartan para rehacerlas, una sola vez por palabra y juego: alguna puede estar bien y volver a salir igual."""
     marca = ctx.mem.j / "exnombres.json"
-    if not ex or not ctx.mem.escribe or marca.exists():
+    hechas = set(ctx.mem._leer(marca, []))
+    ex = ex - hechas
+    if not ex or not ctx.mem.escribe:
         return 0
     rx = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, ex), key=len, reverse=True)) + r")\b")
     malas = [k for k, v in ctx.cache.items() if k not in ctx.mem.propias and isinstance(v, str)
@@ -4616,7 +4687,7 @@ def rehacer_exnombres(ctx: Ctx, ex: set[str]) -> int:
         ctx._inv = ctx._por_nucleo = None
         ctx.guardar_cache()
         print(f"  {len(malas)} traducciones dejaban en ingles palabras que no son nombres (p. ej. {', '.join(sorted(ex)[:6])}): se rehacen.")
-    ctx.mem._escribir(marca, sorted(ex))
+    ctx.mem._escribir(marca, sorted(ex | hechas))
     return len(malas)
 
 
@@ -4632,6 +4703,7 @@ def inferir_generos(archivos: list, ctx: Ctx, dry: bool) -> dict[str, str]:
     cap_rot: Counter = Counter()   # lo mismo, visto en rotulos: por si solo no prueba nada
     mid_rot: Counter = Counter()
     inv = ctx.inversa()
+    largas = portuguesas = 0
     nombre_re = re.compile(r"\b[A-Z][a-z]{2,}(?:-[a-z]+)?\b(?![\'\u2019](?!s\b)[A-Za-z])")
     for p, h, _ in archivos:
         try:
@@ -4644,6 +4716,10 @@ def inferir_generos(archivos: list, ctx: Ctx, dry: bool) -> dict[str, str]:
         quien = getattr(parsed, "quien", None) or None
         for ti, t in enumerate(parsed.textos):
             t = inv.get(t, t)  # si ya esta traducido, se usa el ingles original guardado en la cache
+            if largas < 3000 and len(t.split()) >= 4:
+                largas += 1
+                lat = idioma_latino(h.fmt.sin(t))
+                portuguesas += lat is not None and lat[0] == "pt" and lat[1] >= 2
             narr = True
             if quien and ti < len(quien):
                 narr = quien[ti] in ("Nar", "Narrator")
@@ -4679,6 +4755,7 @@ def inferir_generos(archivos: list, ctx: Ctx, dry: bool) -> dict[str, str]:
                     e[0] += f
                     e[1] += mm
                 sub = nombres[0] if len(nombres) == 1 and sent.lstrip().startswith(nombres[0]) else None
+    ctx.portugues = portuguesas >= 5 and portuguesas >= 0.25 * largas
     res: dict[str, str] = {}
     for w, (f, m) in ev.items():
         tot = f + m
@@ -4695,6 +4772,8 @@ def inferir_generos(archivos: list, ctx: Ctx, dry: bool) -> dict[str, str]:
     antes = {w for w, n in (cap + cap_rot).items() if pasa(w, n, mid[w] + mid_rot[w])}   # el criterio de las versiones anteriores
     # Ahora hacen falta pruebas en frases. Bastan dos en medio de una frase si ademas sale en rotulos ('I love you, Nadine' + 'Nadine')
     nombres = {w for w in antes if pasa(w, cap[w], mid[w]) or (mid[w] >= 2 and not low.get(w.lower(), 0))}
+    if any(h.nombre == "rpgmaker" for _, h, _ in archivos):
+        nombres -= VOCAB_RPGM
     ex = antes - nombres
     nombres -= {o for o, t in ctx.mem.glos.values() if o != t}  # lo que el glosario manda traducir no es un nombre
     nombres |= {n for n in ctx.mem.pers if re.fullmatch(r"[A-Za-z][\w'-]+", n)}
@@ -5024,7 +5103,7 @@ def comprobacion_inicial(base: Path, args, reparar: bool, propias: set | frozens
         ext = p.suffix.lower()
         if ext in EXTS_TEXTO:
             bak = ultima_copia(p)
-        if ext in PAQUETES_EXTS:
+        if ext in PAQUETES_EXTS or es_paquete_unity(p):
             continue  # paquetes Unity y .pck de Godot (varios GB): se restauran solo con --restaurar, nunca se leen enteros al arrancar
         try:
             if bak.stat().st_size > (256 << 20):
@@ -6204,8 +6283,8 @@ def _separar_compartidos(man: dict, out: Path) -> int:
 
 
 def extraer_unity(base: Path, args, texto: bool, texturas: bool, dry: bool) -> int:
-    paquetes = [p for p in iter_files(base, UNITY_EXTS)
-                if not any(part.endswith(SUFIJO_UNITY) for part in p.parts)]
+    paquetes = [p for p in iter_files(base, UNITY_EXTS | {""})
+                if es_paquete_unity(p) and not any(part.endswith(SUFIJO_UNITY) for part in p.parts)]
     if not paquetes:
         return 0
     if dry:
@@ -7550,7 +7629,7 @@ def restaurar_originales(base: Path, que: str = "unity", solo: set | None = None
                 print(f"  {dst.name}: es de otra version del juego que su copia; no se toca")
                 continue
             pares[dst] = copia
-        elif dst.suffix.lower() in exts:
+        elif dst.suffix.lower() in exts or (que != "texto" and es_paquete_unity(dst)):
             pares.setdefault(dst, bak)
         elif (que != "unity" and (dst.suffix.lower() in EXTS_TEXTO or dst.name.lower() == "autotranslatorconfig.ini")
               and not es_archivo_propio(dst, base)
@@ -7759,7 +7838,7 @@ def diagnostico_unity(base: Path, args) -> None:
     a = analizar_log_unity(base)
     imp = imprimir_analisis_log(base, a)
     cambios = _leer_cambios(base)["cambios"]
-    baks = [b for b in iter_files(base, {".bak"}) if b.with_suffix("").suffix.lower() in UNITY_EXTS | IMG_EXTS]
+    baks = [b for b in iter_files(base, {".bak"}) if es_paquete_unity(b.with_suffix("")) or b.with_suffix("").suffix.lower() in IMG_EXTS]
     print()
     if cambios:
         print("  Paquetes que este programa sustituyo:")
