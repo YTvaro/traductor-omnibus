@@ -6948,13 +6948,14 @@ def _ruta_en(base: Path, ruta: str) -> Path | None:
     """Donde esta en ESTA carpeta un paquete que se apunto con su ruta completa. Si el juego se ha copiado, movido o cambiado de
     nombre, la ruta apuntada es la de la otra carpeta, que no se debe tocar. None si aqui no esta ni el paquete ni su copia."""
     p = Path(ruta)
-    if p.is_relative_to(base):
+    if base.parts and p.is_relative_to(base) and ".." not in p.relative_to(base).parts:
         return p
-    for i in range(1, len(p.parts)):
-        q = base.joinpath(*p.parts[i:])
+    partes = [x for x in p.parts if x not in ("..", p.anchor)]   # con --dir relativo se apunta ../juego/x: eso es otra carpeta
+    for i in range(len(partes)):
+        q = base.joinpath(*partes[i:])
         if q.is_file() or q.with_name(q.name + ".bak").is_file():
             return q
-    return None
+    return p if not base.parts and len(partes) == len(p.parts) else None   # --dir . y falta el archivo: que se avise
 
 
 def _leer_cambios(base: Path) -> dict:

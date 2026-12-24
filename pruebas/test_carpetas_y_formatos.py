@@ -87,6 +87,39 @@ def test_cambios_de_otra_carpeta(omn, tmp_path):
     assert omn._leer_cambios(base)["cambios"] == [{"asset": str(base / "A_Data/x.assets"), "bak": str(base / "A_Data/x.assets.bak")}]
 
 
+def test_rutas_relativas(omn, tmp_path, monkeypatch):
+    """Con --dir relativo la ruta apuntada tambien lo es (../juego/x), y desde la copia seguia llevando al otro juego."""
+    for d in ("juego/A_Data", "copia/A_Data"):
+        (tmp_path / d).mkdir(parents=True)
+        (tmp_path / d / "x.assets").write_bytes(b"x")
+    monkeypatch.chdir(tmp_path / "copia")
+    x = Path("A_Data/x.assets")
+    for apuntada in ("../juego/A_Data/x.assets", "../../otro/juego/A_Data/x.assets", "juego/A_Data/x.assets", "A_Data/x.assets",
+                     str(tmp_path / "juego/A_Data/x.assets")):
+        assert omn._ruta_en(Path("."), apuntada) == x, apuntada
+        assert omn._ruta_en(Path("../copia"), apuntada) == Path("../copia") / x, apuntada
+    assert omn._ruta_en(Path("."), "../juego/falta.assets") is None and omn._ruta_en(Path(".."), "../../z/falta.assets") is None
+    assert omn._ruta_en(Path("."), "falta.assets") == Path("falta.assets")   # aqui si: se avisa de que falta
+
+
+def test_copia_de_un_juego_de_godot(servidor, tmp_path):
+    import test_godot as godot
+    g = tmp_path / "juego"
+    g.mkdir()
+    original = godot.construir(1)
+    (g / "j.pck").write_bytes(original)
+    fo.reset()
+    L.ejecutar(g, servidor, modo="inventar")
+    assert (g / "j.pck").read_bytes() != original
+    copia = tmp_path / "copia"
+    shutil.copytree(g, copia)
+    antes = L.arbol_hash(g)
+    rc, out, _ = L.ejecutar(copia, servidor, "--solo-reinyectar", "--reaplicar")
+    assert rc == 0 and L.arbol_hash(g) == antes, out
+    rc, out, _ = L.ejecutar(copia, servidor, "--restaurar")
+    assert rc == 0 and (copia / "j.pck").read_bytes() == original and L.arbol_hash(g) == antes, out
+
+
 def test_godot_no_sale_de_la_carpeta(omn, tmp_path):
     """Una copia a la que le falta el .pck no debe escribir en el del otro juego."""
     import test_godot as godot
