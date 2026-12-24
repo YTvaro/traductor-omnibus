@@ -46,6 +46,9 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 - En Unity se traducen las frases que llevan una barra, como «24/7», o etiquetas como `<b>…</b>`. Antes se tomaban por rutas de archivo y se quedaban en inglés.
 - Si el modelo se salta una línea de un grupo, las demás ya no reciben la traducción de la línea de al lado: el grupo se repite línea a línea. Las que quedaron así en un juego traducido antes se rehacen una vez.
 - En las imágenes, se unen las líneas que el OCR parte en dos y se separan los botones cercanos.
+- No se envían al modelo los nombres internos del programa (`Espacio.Tipo, Ensamblado, Version=...`). De los guiones compilados de Naninovel solo se saca el diálogo, y no se tocan los ajustes del motor.
+- En los juegos de Unity con `catalog.bin` (Addressables 2) también se quita la comprobación (CRC) de los paquetes traducidos, con copia y restauración.
+- En los juegos de Naninovel que ya traen documentos en español se respeta lo traducido y se completa solo lo que falta. Los documentos de otros idiomas no se tocan.
 
 ### Seguridad
 

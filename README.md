@@ -100,7 +100,8 @@ El programa pide una traducción fiel, también en obras de ficción para adulto
 
 - El idioma de destino es siempre español de España.
 - No admite `.pck` cifrados ni incluidos dentro del `.exe`.
-- En los juegos de Unity con Addressables ajusta `catalog.json`, pero no los catálogos binarios o comprimidos (`catalog.bin`, `catalog.bundle`): avisa, y el juego puede rechazar los paquetes traducidos.
+- En los juegos de Unity con Addressables ajusta `catalog.json` y `catalog.bin`, pero no los catálogos comprimidos (`catalog.bundle`): avisa, y el juego puede rechazar los paquetes traducidos. Si no encuentra con seguridad un paquete en `catalog.bin`, no lo sustituye y termina con el código 3.
+- En los juegos de Naninovel que ya traen español completa lo que falta en sus documentos: hay que elegir Spanish en los ajustes del juego para verlo.
 - En RPG Maker no traduce los comandos de plugin (código 357) ni los scripts.
 - El control de censura usa listas de palabras: puede dejar sin traducir alguna línea correcta. La propuesta queda en `fallos.log`.
 - Si el modelo cambia de sitio las traducciones de un grupo, el programa lo detecta por la forma de las frases. En grupos muy pequeños o con frases muy parecidas puede no notarlo.
