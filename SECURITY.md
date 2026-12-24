@@ -14,7 +14,7 @@ No abras un issue público. En la página del repositorio entra en **Security**,
 
 No adjuntes archivos de juegos comerciales. Quita rutas, nombres de usuario y claves de los registros.
 
-Si no ves esa opción, escribe a TU_CONTACTO.
+Si no ves esa opción, escribe a yojo13245@gmail.com.
 
 ## Qué se considera un problema de seguridad
 

@@ -2,11 +2,9 @@
 
 Lista para quien mantiene el proyecto. Se hace una vez.
 
-## 1. Rellenar los datos
+## 1. Revisar los datos
 
-| Texto | Archivos | Qué poner |
-| --- | --- | --- |
-| `TU_CONTACTO` | `CODE_OF_CONDUCT.md`, `SECURITY.md` | Un contacto público. Mejor uno que no sea tu correo personal |
+El usuario de GitHub está en `.github/CODEOWNERS` y `.github/ISSUE_TEMPLATE/config.yml`. El contacto público, en `CODE_OF_CONDUCT.md` y `SECURITY.md`.
 
 El enlace de `config.yml` supone que el repositorio se llama `traductor-omnibus`. `LICENSE` nombra a los «Autores de Traductor Omnibus»; puedes poner tu nombre o tu usuario.
 
