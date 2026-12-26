@@ -10,6 +10,8 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 
 - `--restaurar texto` devuelve los archivos de texto a su original. `--restaurar todo` también los incluye.
 - `--no-estricto`, `--max-texto-mb` y `--max-zip-gb`.
+- Los menús, botones y tutoriales que son imágenes se buscan y se traducen solos en Unity, Godot, RPG Maker (también cifradas) e imágenes sueltas.
+- `--sin-imagenes` y `--minutos-imagenes`.
 - Pruebas automáticas y comparación de modelos.
 
 ### Cambiado
@@ -18,6 +20,7 @@ Primera versión pública. Cambios respecto a la versión privada anterior:
 - No hay ningún nombre protegido de serie: se indican con `proteger.txt` o `--proteger`.
 - Las traducciones con cifras cambiadas, honoríficos perdidos, posible censura o texto a medio traducir no se guardan: la línea conserva el original.
 - El programa pregunta antes de instalar paquetes o descargar herramientas, y usa versiones fijadas.
+- La búsqueda de texto en imágenes está activada de serie y usa RapidOCR. `--imagenes` sigue repasándolas todas, con EasyOCR si no se indica otro.
 - Termina con el código 3 si queda algo sin traducir o sin poder leer, o si `--restaurar` no puede devolver algún archivo.
 - Al actualizarse un juego, se guarda otra copia del original nuevo sin borrar la anterior.
 

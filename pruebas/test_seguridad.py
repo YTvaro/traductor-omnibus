@@ -227,11 +227,22 @@ def test_si_a_todo_pregunta_una_vez(omn, llamadas, monkeypatch):
 
 
 def test_imagenes_pregunta_al_principio(omn, llamadas, monkeypatch):
+    """Una sola pregunta que nombra todos los paquetes con su version; preguntar no instala nada."""
     monkeypatch.setattr(omn.importlib.util, "find_spec", lambda n: None)
-    preguntas = teclado(monkeypatch, "s", "s", "n", "s")
-    omn.permisos_imagenes(types.SimpleNamespace(ocr_motor="rapid"))
-    assert len(preguntas) == 4 and llamadas == []
-    assert omn.PERMISOS["opencv-python"] is False and omn.PERMISOS["rapidocr-onnxruntime"] is True
+    paquetes = ["pillow", "numpy", "opencv-python", "onnxruntime", "rapidocr"]
+    preguntas = teclado(monkeypatch, "s")
+    args = types.SimpleNamespace(ocr_motor="rapid", imagenes=False)
+    assert omn.permisos_imagenes(args) is True and omn.permisos_imagenes(args) is True
+    assert len(preguntas) == 1 and llamadas == [] and all(f"{p}=={omn.VERSIONES[p]}" in preguntas[0] for p in paquetes)
+    assert all(omn.PERMISOS[p] is True for p in [*paquetes, "rapidocr-onnxruntime"])
+
+
+def test_imagenes_si_se_dice_que_no(omn, llamadas, monkeypatch):
+    monkeypatch.setattr(omn.importlib.util, "find_spec", lambda n: None)
+    preguntas = teclado(monkeypatch, "n")
+    args = types.SimpleNamespace(ocr_motor="rapid", imagenes=False)
+    assert omn.permisos_imagenes(args) is False and omn.permisos_imagenes(args) is False
+    assert len(preguntas) == 1 and llamadas == []
 
 
 def test_todo_paquete_tiene_version_fijada(omn):

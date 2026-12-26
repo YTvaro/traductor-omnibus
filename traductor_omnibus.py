@@ -2,20 +2,21 @@
 """TRADUCTOR OMNIBUS: descomprime, traduce texto y traduce el texto de las imagenes de un juego, con Ollama local.
 
 Instalacion (una vez):
-    pip install requests unrpa UnityPy pillow numpy opencv-python easyocr
+    pip install requests unrpa UnityPy pillow numpy opencv-python onnxruntime rapidocr
 
 Uso basico:
     python traductor_omnibus.py --dir "C:\\ruta\\del\\juego" --dry-run     # mira que hay, no toca nada
     python traductor_omnibus.py --dir "C:\\ruta\\del\\juego"               # extrae + traduce texto
-    python traductor_omnibus.py --dir "C:\\ruta\\del\\juego" --imagenes    # ademas, traduce texto en imagenes
+    python traductor_omnibus.py --dir "C:\\ruta\\del\\juego" --imagenes    # mira TODAS las imagenes, no solo las que busca el
     python traductor_omnibus.py --tipo renpy --solo script --muestra 8     # un motor / un archivo, ver que detecta
 
 FASE 1 Extraccion: .zip (zipfile), .rpa de Ren'Py (unrpa -mp game archivo.rpa) y paquetes Unity
-        (*.assets / *.bundle / *.unity3d y las escenas sueltas level0, mainData... con UnityPy: TextAsset, MonoBehaviour y, con --imagenes, Texture2D).
+        (*.assets / *.bundle / *.unity3d y las escenas sueltas level0, mainData... con UnityPy: TextAsset, MonoBehaviour y
+        las Texture2D con texto).
 FASE 2 Texto (se detecta solo, o con --tipo): Unity JSON "english" (Utage), XUnity .txt (Original=Traduccion),
         Ren'Py .rpy, RPG Maker MV/MZ .json (dialogos 401/405/102/101, nombre del mapa, nombres/descripciones/mensajes de la
         base de datos y System.json: titulo, moneda y terminos de menus y combate) y VN .txt (index/hablante).
-FASE 3 Imagenes (--imagenes): OCR (easyocr) -> traduccion -> inpainting (OpenCV) -> texto nuevo (Pillow).
+FASE 3 Imagenes (menus y botones que son dibujos; --sin-imagenes la quita): OCR -> traduccion -> inpainting (OpenCV) -> texto nuevo (Pillow).
 FASE 4 Reinyeccion de lo traducido dentro de los paquetes Unity (con .bak del paquete original). El paquete nuevo se
         VUELVE A ABRIR y se valida antes de sustituir el original; no se tocan atlas/fuentes; cada cambio queda en
         .omnibus_cambios.json.
@@ -161,6 +162,7 @@ import gzip
 import hashlib
 import importlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -188,6 +190,7 @@ MAX_INTENTOS = 2  # veces que se reintenta un texto que el modelo no consigue tr
 MARCA = "EN_CURSO"
 LOG_NAME = "fallos.log"
 REG_IMG = ".omnibus_imagenes.registro"
+REG_IMG_AUTO = ".omnibus_imagenes_vistas.registro"   # imagenes sueltas ya miradas al buscar las que llevan texto
 SUFIJO_UNITY = "_omnibus"
 BOM = b"\xef\xbb\xbf"
 MEM_DIR = ".omnibus_memoria"
@@ -222,6 +225,7 @@ MAX_ZIP_GB = 50      # --max-zip-gb: GB descomprimidos entre todos los .zip de u
 MAX_ZIP_ENTRADAS = 200_000   # archivos dentro de un .zip
 SKIP_DIRS = {ESTADO_DIR, MEM_DIR, ".vn_estado", "__pycache__", ".git", "node_modules", ".godot", ".import"}
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+IMG_CIFRADAS = {".png_", ".rpgmvp"}   # RPG Maker MV/MZ
 UNITY_EXTS = {".assets", ".bundle", ".unity3d"}
 ESCENA_UNITY_RE = re.compile(r"level\d+|mainData|globalgamemanagers")   # paquetes de Unity sin extension, en <juego>_Data
 GODOT_TEXTO_EXTS = {".gd", ".tscn", ".tres"}   # Godot: dialogos (.gd) y textos de interfaz (.tscn/.tres)
@@ -6026,7 +6030,7 @@ CONF = {"auto_instalar": True, "estricto": True, "max_texto": MAX_TEXTO_MB << 20
 # Versiones comprobadas que se instalan si el usuario lo acepta. Al cambiar una, vuelve a pasar las pruebas.
 VERSIONES = {"unrpa": "2.3.0", "UnityPy": "1.25.4", "TypeTreeGeneratorAPI": "0.0.10", "pillow": "13.0.0", "numpy": "2.5.5",
              "opencv-python": "5.1.0.95", "easyocr": "1.7.2", "rapidocr": "3.10.1", "rapidocr-onnxruntime": "1.4.4",
-             "psutil": "7.2.2", "rpycdec": "0.2.0"}
+             "onnxruntime": "1.32.0",              "psutil": "7.2.2", "rpycdec": "0.2.0"}
 PERMISOS: dict[str, bool] = {}   # respuesta del usuario por paquete ("*" = si a todo); no se pregunta dos veces lo mismo
 
 
@@ -6054,15 +6058,28 @@ def _permiso(clave: str, que: str) -> bool:
     return PERMISOS[clave]
 
 
-def permisos_imagenes(args) -> None:
-    """Con --imagenes, pregunta al empezar por lo que falte: asi no se queda esperando una respuesta horas despues."""
-    rapid = getattr(args, "ocr_motor", "easyocr") == "rapid"
-    for pip_name, modulo in (("pillow", "PIL"), ("numpy", "numpy"), ("opencv-python", "cv2"),
-                             ("rapidocr", "rapidocr") if rapid else ("easyocr", "easyocr")):
-        if importlib.util.find_spec(modulo) is None:
-            _permiso(pip_name, f"instalar {_fijado(pip_name)} con pip")
-    if "rapidocr" in PERMISOS:   # su sustituto en Pythons antiguos: vale la misma respuesta
-        PERMISOS.setdefault("rapidocr-onnxruntime", PERMISOS["rapidocr"])
+def permisos_imagenes(args) -> bool:
+    """Pregunta una sola vez, al empezar, por todo lo que falte para las imagenes: asi no se queda esperando una respuesta horas
+    despues. False si falta algo y no se puede instalar."""
+    rapid = args.ocr_motor == "rapid"
+    faltan = [pip_name for pip_name, modulo in (("pillow", "PIL"), ("numpy", "numpy"), ("opencv-python", "cv2"),
+                                                *((("onnxruntime", "onnxruntime"), ("rapidocr", "rapidocr")) if rapid
+                                                  else (("easyocr", "easyocr"),)))
+              if importlib.util.find_spec(modulo) is None]
+    if "rapidocr" in faltan and importlib.util.find_spec("rapidocr_onnxruntime"):   # su sustituto en Pythons antiguos
+        faltan.remove("rapidocr")
+    if not faltan:
+        return True
+    clave = "imagenes:" + args.ocr_motor
+    nuevo = clave not in PERMISOS
+    si = _permiso(clave, "instalar con pip " + ", ".join(map(_fijado, faltan)) + " para traducir los menus y botones que son imagenes")
+    if si:
+        PERMISOS.update(dict.fromkeys([*faltan, *(["rapidocr-onnxruntime"] if "rapidocr" in faltan else [])], True))
+    elif nuevo:
+        PERMISOS[clave] = False
+        print("  Las imagenes con texto se quedan como estan. Para traducirlas: pip install " + " ".join(map(_fijado, faltan))
+              + ("" if args.imagenes else "\n  (con --sin-imagenes no se vuelve a preguntar)"))
+    return si
 
 
 def asegurar_paquete(pip_name: str, modulo: str, aviso: str = "") -> bool:
@@ -7906,8 +7923,9 @@ def reinyectar_godot(base: Path, args) -> int:
             cambios: dict[str, bytes] = {}
             quitar: set[str] = set()
             omitidos: list[str] = []
+            texturas = man.get("texturas") or {}   # imagenes: su nombre dentro del paquete no es el de la carpeta
             for rel, f in pendientes.items():
-                nombre = paq.prefijo + rel
+                nombre = texturas.get(rel) or paq.prefijo + rel
                 if nombre not in paq.indice:
                     compilado = nombre + ".remap" in paq.indice or (
                         f.suffix.lower() == ".gd" and any(nombre[:-3] + s in paq.indice for s in (".gdc", ".gde")))
@@ -7936,7 +7954,8 @@ def reinyectar_godot(base: Path, args) -> int:
             tam_antes = pck.stat().st_size
             _reemplazar_archivo(nuevo, pck)
             registrar_cambio(base, pck, bak, {"archivos": len(cambios)}, tam_antes, pck.stat().st_size, sha1_archivo(pck))
-            previos.update({rel: sha1_archivo(f) for rel, f in pendientes.items() if paq.prefijo + rel in cambios})
+            previos.update({rel: sha1_archivo(f) for rel, f in pendientes.items()
+                            if (texturas.get(rel) or paq.prefijo + rel) in cambios})
             escritura_atomica(mp, json.dumps(man, ensure_ascii=False, indent=1).encode("utf-8"))
             hechos += 1
             print(f"     hecho: {len(cambios)} archivos dentro del paquete (original en {bak.name}; --restaurar lo devuelve)")
@@ -8188,7 +8207,7 @@ def restaurar_originales(base: Path, que: str = "unity", solo: set | None = None
         for c in _leer_cambios(base)["cambios"]:
             if c.get("bak"):
                 pares[Path(c["asset"])] = Path(c["bak"])
-    exts = {"unity": set(PAQUETES_EXTS), "texto": set(), "todo": set(PAQUETES_EXTS) | IMG_EXTS}[que]
+    exts = {"unity": set(PAQUETES_EXTS), "texto": set(), "todo": set(PAQUETES_EXTS) | IMG_EXTS | IMG_CIFRADAS}[que]
     textos: set[Path] = set()
     for bak in iter_files(base, {".bak"}):
         dst = bak.with_suffix("")
@@ -8409,7 +8428,7 @@ def diagnostico_unity(base: Path, args) -> None:
     a = analizar_log_unity(base)
     imp = imprimir_analisis_log(base, a)
     cambios = _leer_cambios(base)["cambios"]
-    baks = [b for b in iter_files(base, {".bak"}) if es_paquete_unity(b.with_suffix("")) or b.with_suffix("").suffix.lower() in IMG_EXTS]
+    baks = [b for b in iter_files(base, {".bak"}) if es_paquete_unity(b.with_suffix("")) or b.with_suffix("").suffix.lower() in IMG_EXTS | IMG_CIFRADAS]
     print()
     if cambios:
         print("  Paquetes que este programa sustituyo:")
@@ -9161,14 +9180,19 @@ class LectorRapid:
         except ImportError:
             from rapidocr_onnxruntime import RapidOCR
             self.nuevo = False
-        self.motor = RapidOCR()
+        try:
+            self.motor = RapidOCR(params={"Global.log_level": "error"}) if self.nuevo else RapidOCR()
+        except Exception:
+            self.motor = RapidOCR()
 
+    # RapidOCR recuerda las opciones de la llamada anterior: se pasan siempre todas. El detector de texto girado se deja apagado
+    # (los rotulos de un juego no estan boca abajo y con palabras cortas se equivoca).
     def readtext(self, rgb):
         bgr = rgb[:, :, ::-1].copy() if getattr(rgb, "ndim", 0) == 3 and rgb.shape[2] >= 3 else rgb
-        res = self.motor(bgr)
+        res = self.motor(bgr, use_det=True, use_cls=False, use_rec=True)
         salida = []
         if self.nuevo and not isinstance(res, tuple):
-            if res is None or getattr(res, "boxes", None) is None:
+            if res is None or getattr(res, "boxes", None) is None or not getattr(res, "txts", None):
                 return []
             for box, txt, conf in zip(res.boxes, res.txts, res.scores):
                 salida.append(([[float(x), float(y)] for x, y in box], str(txt), float(conf)))
@@ -9177,6 +9201,30 @@ class LectorRapid:
         for box, txt, conf in (lista or []):
             salida.append(([[float(x), float(y)] for x, y in box], str(txt), float(conf)))
         return salida
+
+    def hay_texto(self, rgb, cv2) -> bool:
+        """Solo la deteccion, en pequeno: es lo que permite repasar miles de imagenes. Ante la duda, True."""
+        h, w = rgb.shape[:2]
+        k = min(1.0, 1280 / max(h, w))
+        if max(h, w) < 700:
+            return True   # con las pequenas no se gana nada
+        try:
+            peq = cv2.resize(rgb, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 1 else rgb
+            res = self.motor(peq[:, :, ::-1].copy(), use_det=True, use_cls=False, use_rec=False)
+            cajas = res[0] if isinstance(res, tuple) else getattr(res, "boxes", None)
+            return cajas is not None and len(cajas) > 0
+        except Exception:
+            return True
+
+    def leer_linea(self, rgb) -> tuple[str, float]:
+        """Lee un recorte que es una sola linea."""
+        try:
+            res = self.motor(rgb[:, :, ::-1].copy(), use_det=False, use_cls=False, use_rec=True)
+            if isinstance(res, tuple):
+                return (str(res[0][0][0]), float(res[0][0][1])) if res[0] else ("", 0.0)
+            return (str(res.txts[0]), float(res.scores[0])) if getattr(res, "txts", None) else ("", 0.0)
+        except Exception:
+            return "", 0.0
 
 
 def ocr_basura(t: str) -> bool:
@@ -9188,124 +9236,9 @@ def ocr_basura(t: str) -> bool:
     return not any(re.search(r"[aeiouyAEIOUYÀ-ÿ]", w) for w in palabras)
 
 
-def _unir_cajas_de_linea(lineas: list[dict]) -> list[dict]:
-    """El OCR parte a veces una linea en varias cajas ("Start" + "Game"): se unen las que estan a la misma altura, miden casi lo
-    mismo y no las separa mas que un espacio. Dos botones contiguos quedan mas lejos y no se tocan."""
-    res: list[dict] = []
-    for l in sorted(lineas, key=lambda l: l["x0"]):
-        h = max(1.0, l["y1"] - l["y0"])
-        for b in res:
-            hb = max(1.0, b["y1"] - b["y0"])
-            alto = min(b["y1"], l["y1"]) - max(b["y0"], l["y0"])
-            if (-0.3 * min(h, hb) <= l["x0"] - b["x1"] <= 0.5 * min(h, hb) and alto >= 0.7 * max(h, hb)):
-                sep = "" if CJK_RE.search(b["t"][-1]) and CJK_RE.search(l["t"][0]) else " "
-                b["t"] += sep + l["t"]
-                b["x1"], b["y0"], b["y1"] = max(b["x1"], l["x1"]), min(b["y0"], l["y0"]), max(b["y1"], l["y1"])
-                b["polys"] += l["polys"]
-                break
-        else:
-            res.append(dict(l))
-    return res
-
-
-def _parece_boton(t: str) -> bool:
-    """Texto corto de boton o menu ("Start Game", "はじめる"): sin puntuacion de frase y, en alfabeto latino, con mayuscula inicial."""
-    if re.search(r"[.,;:!?\u2026\u3001\u3002\uff01\uff1f-]\s*$", t):
-        return False
-    if CJK_RE.search(t):
-        return len(t) <= 6
-    return len(t.split()) <= 4 and (t[0].isupper() or t[0].isdigit())
-
-
-def bloques_ocr(resultados, conf_min: float) -> list[dict]:
-    """Agrupa las lineas detectadas en bloques de texto (parrafos/botones) y descarta lo que no es texto."""
-    lineas = []
-    for box, texto, conf in resultados:
-        texto = (texto or "").strip()
-        if conf < conf_min or not texto:
-            continue
-        xs, ys = [p[0] for p in box], [p[1] for p in box]
-        lineas.append({"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys), "t": texto,
-                       "polys": [[[float(p[0]), float(p[1])] for p in box]]})
-    lineas = _unir_cajas_de_linea(lineas)
-    lineas.sort(key=lambda l: (l["y0"], l["x0"]))
-    bloques: list[dict] = []
-    for l in lineas:
-        h = max(1.0, l["y1"] - l["y0"])
-        for b in reversed(bloques[-6:]):
-            gap = l["y0"] - b["y1"]
-            solape = min(b["x1"], l["x1"]) - max(b["x0"], l["x0"])
-            if -0.3 * h <= gap <= 0.8 * h and solape > 0 and abs(h - b["lh"]) <= 0.4 * b["lh"]:
-                if gap > 0.35 * h and _parece_boton(b["ult"]) and _parece_boton(l["t"]):
-                    continue   # dos botones de un menu, no dos lineas de un parrafo
-                b["x0"], b["y0"] = min(b["x0"], l["x0"]), min(b["y0"], l["y0"])
-                b["x1"], b["y1"] = max(b["x1"], l["x1"]), max(b["y1"], l["y1"])
-                b["t"] += " " + l["t"]
-                b["ult"] = l["t"]
-                b["polys"].extend(l["polys"])
-                b["n"] += 1
-                break
-        else:
-            bloques.append({"x0": l["x0"], "y0": l["y0"], "x1": l["x1"], "y1": l["y1"], "t": l["t"],
-                            "ult": l["t"], "polys": l["polys"], "n": 1, "lh": h})
-    res = []
-    for b in bloques:
-        t = re.sub(r"\s+", " ", b["t"]).strip()
-        letras = sum(c.isalpha() for c in t)
-        if letras < 3 or letras < 0.55 * len(t.replace(" ", "")):
-            continue
-        if not CJK_RE.search(t) and not re.search(r"[A-Za-zÀ-ÿ]{3,}", t):
-            continue
-        if not CJK_RE.search(t) and ocr_basura(t):
-            continue
-        b["t"] = t
-        res.append(b)
-    return res
-
-
 def _kernel(cv2, r: int):
     r = max(1, int(r))
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-
-
-def borrar_texto(cv2, np, bgr, alpha, bloque) -> tuple[object, tuple[int, int, int], tuple[int, int, int], float]:
-    """Inpainting limpio: solo se rehacen los pixeles del texto (no un rectangulo). Devuelve (bgr, color_texto, contorno)."""
-    h, w = bgr.shape[:2]
-    lh = bloque["lh"]
-    poly0 = np.zeros((h, w), np.uint8)
-    for poly in bloque["polys"]:
-        cv2.fillPoly(poly0, [np.array(poly, np.int32)], 255)
-    poly_mask = cv2.dilate(poly0, _kernel(cv2, max(2, lh * 0.12)))
-    anillo = cv2.dilate(poly_mask, _kernel(cv2, lh * 0.5))
-    anillo = cv2.bitwise_and(anillo, cv2.bitwise_not(poly_mask))
-    dentro = poly_mask > 0
-    fuera = anillo > 0
-    bg = np.median(bgr[fuera], axis=0) if fuera.any() else np.median(bgr[~dentro], axis=0)
-    px = bgr[dentro].astype(np.float32)
-    d = np.linalg.norm(px - bg.astype(np.float32), axis=1)
-    umbral = max(35.0, 0.45 * float(np.percentile(d, 95))) if len(d) else 35.0
-    es_texto = d > umbral
-    mask = np.zeros((h, w), np.uint8)
-    cobertura = 0.0
-    if es_texto.sum() >= 8:
-        tmp = np.zeros(len(d), np.uint8)
-        tmp[es_texto] = 255
-        mask[dentro] = tmp
-        cobertura = float((mask[poly0 > 0] > 0).mean()) if (poly0 > 0).any() else 0.0
-        mask = cv2.dilate(mask, _kernel(cv2, max(2, lh * 0.1)))  # cubre bordes suavizados y halos de JPEG
-        mask = cv2.bitwise_and(mask, poly_mask)
-        fuertes = d >= np.percentile(d[es_texto], 60)
-        color_bgr = np.median(px[es_texto & fuertes], axis=0)
-    else:
-        mask = poly_mask.copy()
-        color_bgr = np.array([255, 255, 255], np.float32) if bg.mean() < 128 else np.array([0, 0, 0], np.float32)
-    limpio = cv2.inpaint(bgr, mask, 3, cv2.INPAINT_TELEA)
-    if alpha is not None and fuera.any():
-        alpha[mask > 0] = int(np.median(alpha[fuera]))
-    color = (int(color_bgr[2]), int(color_bgr[1]), int(color_bgr[0]))
-    lum = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
-    contorno = (0, 0, 0) if lum > 140 else (255, 255, 255)
-    return limpio, color, contorno, cobertura
 
 
 def _envolver(texto: str, font, ancho: float) -> list[str]:
@@ -9322,54 +9255,837 @@ def _envolver(texto: str, font, ancho: float) -> list[str]:
     return lineas or [texto]
 
 
-def dibujar_texto(ImageDraw, ImageFont, capa_draw, texto: str, bloque: dict, color, contorno,
-                  fuente: str, tam_img: tuple[int, int]) -> int:
-    """Escribe 'texto' dentro del cuadro original, reduciendo el cuerpo de letra hasta que quepa. Devuelve el tamano."""
-    x0, y0, x1, y1 = [int(round(v)) for v in (bloque["x0"], bloque["y0"], bloque["x1"], bloque["y1"])]
-    W, H = max(1, x1 - x0), max(1, y1 - y0)
-    tam = max(8, int(bloque["lh"] * 1.2))  # el alto medido es el de los glifos; el cuerpo es algo mayor
-    while True:
-        font = ImageFont.truetype(fuente, tam)
-        lineas = _envolver(texto, font, W)
-        paso = tam * 1.2
-        alto_glifos = max(font.getbbox(l)[3] - font.getbbox(l)[1] for l in lineas)
-        total = (len(lineas) - 1) * paso + alto_glifos
-        ancho_max = max(font.getlength(l) for l in lineas)
-        if (total <= H * 1.2 and ancho_max <= W * 1.05) or tam <= 8:
+# ---------------------------------------------------------------------------- borrar y volver a escribir con el mismo estilo
+def _componer(np, rgba):
+    """RGBA -> RGB sobre un fondo liso que contrasta con lo dibujado: un boton transparente se lee mejor asi que sobre negro."""
+    a = rgba[..., 3]
+    op = a > 128
+    claro = bool(op.any()) and float(rgba[op][:, :3].mean()) > 110
+    fondo = np.array((60, 60, 70) if claro else (225, 225, 225), np.uint16)
+    al = a[..., None].astype(np.uint16)
+    return ((rgba[..., :3].astype(np.uint16) * al + fondo * (255 - al)) // 255).astype(np.uint8)
+
+
+MODOS_TINTA = ("suelto", "mediana", "colores", "floja")   # formas de separar la letra del fondo, de la mas fiable a la menos
+
+
+def _tinta_linea(cv2, np, pre, p, lh: float, dx: int, dy: int, mascara, modo: str) -> bool:
+    """Marca en 'mascara' los pixeles de letra de una linea. 'mediana': el fondo es la mediana de una ventana ancha (paneles lisos o
+    en degradado). 'suelto': letras sin panel detras, rodeadas de transparencia; todo lo dibujado es letra.
+    'colores': el fondo son los colores que rodean la linea (cuadros, tejados). 'floja': texto oscurecido o tenue.
+    Los trozos que siguen fuera de la caja del OCR (el borde del boton, un adorno) no son letras."""
+    H, W = pre.shape[:2]
+    xs, ys = [q[0] - dx for q in p], [q[1] - dy for q in p]
+    a, b, c, d = max(0, int(min(xs))), min(W, int(max(xs)) + 1), max(0, int(min(ys))), min(H, int(max(ys)) + 1)
+    z = pre[c:d, a:b]
+    if z.shape[0] < 6 or z.shape[1] < 6:
+        return False
+    if modo == "suelto":
+        dibujo = z[..., 3] > 24
+        borde = [pre[c - 3, a:b, 3] if c >= 3 else None, pre[d + 2, a:b, 3] if d + 2 < H else None,
+                 pre[c:d, a - 3, 3] if a >= 3 else None, pre[c:d, b + 2, 3] if b + 2 < W else None]
+        borde = [x for x in borde if x is not None]   # el borde de la imagen cuenta como transparente
+        if dibujo.mean() < 0.02 or dibujo.mean() > 0.97 or any((x > 24).mean() > 0.12 for x in borde):
+            return False
+        esquinas = [dibujo[:4, :4].mean(), dibujo[:4, -4:].mean(), dibujo[-4:, :4].mean(), dibujo[-4:, -4:].mean()]
+        fil = dibujo.mean(axis=1)
+        if sum(x > 0.5 for x in esquinas) > 1 or (dibujo.mean() > 0.8 and float((fil > 0.97).mean()) > 0.75):
+            return False   # un rectangulo lleno: es un boton, no letras sueltas
+        mascara[c:d, a:b] |= dibujo
+        return True
+    difs = []
+    if modo == "colores":
+        g, r = max(2, int(lh * 0.1)), max(2, int(lh * 0.12))
+        marco = np.concatenate([x.reshape(-1, 4) for x in (pre[max(0, c - g):c + r // 2, a:b], pre[d - r // 2:d + g, a:b],
+                                                         pre[c:d, max(0, a - g):a + r // 2], pre[c:d, b - r // 2:b + g]) if x.size]).astype(np.float32)
+        if len(marco) > 3000:
+            marco = marco[np.random.default_rng(0).permutation(len(marco))[:3000]]
+        k = min(6, max(1, len(marco) // 40))
+        _, et, cen = cv2.kmeans(marco, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0), 2, cv2.KMEANS_PP_CENTERS)
+        peso = np.bincount(et.ravel(), minlength=k) / len(marco)
+        difs.append(np.min([np.abs(z.astype(np.float32) - cen[i]).max(axis=2) for i in range(k) if peso[i] > 0.04], axis=0))
+    else:
+        e = max(1.0, lh / 26)
+        q = cv2.resize(z, (max(4, int(z.shape[1] / e)), max(4, int(z.shape[0] / e))), interpolation=cv2.INTER_AREA)
+        q = cv2.copyMakeBorder(q, 14, 14, 14, 14, cv2.BORDER_REFLECT)
+        for k in (41, 25):
+            f = cv2.resize(cv2.medianBlur(q, k)[14:-14, 14:-14], (z.shape[1], z.shape[0]), interpolation=cv2.INTER_LINEAR)
+            difs.append(np.abs(z.astype(np.int16) - f.astype(np.int16)).max(axis=2))
+    mejor = None
+    for dif in difs:
+        tope = float(np.percentile(dif, 97))
+        if tope < (40 if modo == "mediana" else 18):
+            continue
+        t = (dif > (max(24.0, 0.25 * tope) if modo == "mediana" else max(8.0, 0.33 * tope))).astype(np.uint8)
+        n, et, st, _ = cv2.connectedComponentsWithStats(t, connectivity=8)
+        con_fuerte = np.bincount(et[dif > (max(36.0, 0.5 * tope) if modo == "mediana" else 0.55 * tope)], minlength=n)
+        h, w = t.shape
+        vale = np.zeros(n, bool)
+        for i in range(1, n):
+            x, y, an, al, _ = st[i]
+            toca = int(y == 0) + int(y + al == h) + int(x == 0) + int(x + an == w)
+            vale[i] = con_fuerte[i] >= 3 and not (toca and (al < 0.45 * h or an > 0.9 * w or toca > 1)) and 0.12 * h < y + al / 2 < 0.9 * h
+        m = vale[et]
+        cub = float(m.mean())
+        if not 0.02 < cub < 0.7:
+            continue
+        cols = np.nonzero(m.any(axis=0))[0]
+        nota = (cols[-1] - cols[0]) / w - 0.3 * max(0.0, cub - 0.45)
+        if mejor is None or nota > mejor[0] + 0.03:
+            mejor = (nota, m)
+    if mejor is None or mejor[0] < 0.6:
+        return False
+    mascara[c:d, a:b] |= mejor[1]
+    return True
+
+
+def _se_lee(cv2, np, pre, tinta, bloque, dx: int, dy: int, leer) -> bool:
+    """El OCR vuelve a mirar el sitio ya borrado: si aun se lee el texto, no se ha borrado bien."""
+    solo = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
+    for p, t in zip(bloque["polys"], bloque["lineas"]):
+        a, b = max(0, int(min(q[0] for q in p)) - dx), int(max(q[0] for q in p)) - dx + 1
+        c, d = max(0, int(min(q[1] for q in p)) - dy), int(max(q[1] for q in p)) - dy + 1
+        z, t2 = pre[c:d, a:b], tinta[c:d, a:b]
+        if not z.size or not t2.any():
+            continue
+        # sin contraste no se ve nada, aunque el OCR adivine la sombra de una letra
+        fondo = cv2.medianBlur(z.copy(), min(31, 2 * (min(z.shape[:2]) // 3) + 1)) if min(z.shape[:2]) >= 6 else z
+        if float(np.percentile(np.abs(z.astype(np.int16) - fondo.astype(np.int16)).max(axis=2)[t2], 96)) < 13:
+            continue
+        hay, conf = leer(pre[c:d, a:b, :3].copy())
+        if conf > 0.4 and difflib.SequenceMatcher(None, solo(hay), solo(t)).ratio() > 0.4:
+            return True
+    return False
+
+
+def borrar_bloque(cv2, np, rgba, bloque, leer=None) -> dict | None:
+    """Quita el texto de un bloque en 'rgba' (se modifica) y devuelve su estilo: color, contorno, grosor y cajas de tinta."""
+    H, W = rgba.shape[:2]
+    lh = bloque["lh"]
+    m = int(lh * 0.9) + 6
+    x0, y0 = max(0, int(bloque["x0"]) - m), max(0, int(bloque["y0"]) - m)
+    x1, y1 = min(W, int(bloque["x1"]) + m), min(H, int(bloque["y1"]) + m)
+    zona = rgba[y0:y1, x0:x1]
+    al = zona[..., 3:].astype(np.float32) / 255
+    pre = np.dstack([zona[..., :3] * al, zona[..., 3:]]).astype(np.uint8)   # premultiplicado: lo transparente no aporta color
+    for modo in MODOS_TINTA:
+        tinta = np.zeros(zona.shape[:2], bool)
+        if not all([_tinta_linea(cv2, np, pre, p, lh, x0, y0, tinta, modo) for p in bloque["polys"]]):
+            continue
+        limpio = False
+        for k in (0.06, 0.12):   # si queda un halo que aun se lee, se borra un poco mas alrededor
+            quitar = cv2.dilate(tinta.astype(np.uint8) * 255, _kernel(cv2, max(2, lh * k)))
+            if modo == "suelto":
+                nuevo = pre.copy()
+                nuevo[quitar > 0] = 0
+            else:
+                nuevo = np.dstack([cv2.inpaint(pre[..., :3].copy(), quitar, 3, cv2.INPAINT_TELEA), cv2.inpaint(pre[..., 3].copy(), quitar, 3, cv2.INPAINT_TELEA)])
+            limpio = leer is None or not _se_lee(cv2, np, nuevo, tinta, bloque, x0, y0, leer)
+            if limpio:
+                break
+        if limpio:
             break
-        tam -= 1
-    sw = 1 if tam < 28 else 2
-    y = max(0, min(y0 + (H - total) / 2, tam_img[1] - total))
+    else:
+        return None   # no se separa bien del dibujo: mejor dejarlo como esta que emborronarlo
+    # colores: el relleno esta en el centro de los trazos y el contorno en el borde
+    dt = cv2.distanceTransform(tinta.astype(np.uint8), cv2.DIST_L2, 3)
+    ys, xs = np.nonzero(tinta)
+    sel = np.random.default_rng(0).permutation(len(ys))[:6000]
+    ys, xs = ys[sel], xs[sel]
+    a_px = pre[ys, xs, 3:].astype(np.float32)
+    px = np.clip(pre[ys, xs, :3].astype(np.float32) * 255 / np.maximum(a_px, 1), 0, 255)
+    fuerte = a_px[:, 0] > 200
+    if fuerte.sum() >= 30:
+        px, ys, xs = px[fuerte], ys[fuerte], xs[fuerte]
+    k = min(4, max(1, len(px) // 20))
+    _, et, cen = cv2.kmeans(px, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0), 2, cv2.KMEANS_PP_CENTERS)
+    et = et.ravel()
+    prof = dt[ys, xs]
+    grupos = []
+    for i in range(k):
+        c = et == i
+        if c.any():
+            grupos.append([cen[i], float(c.mean()), float(prof[c].mean())])
+    grupos.sort(key=lambda g: -g[1])
+    fb = nuevo[ys, xs]
+    opaco = float(fb[:, 3].mean()) > 128
+    bg = np.median(fb[:, :3], axis=0).astype(np.float32) if opaco else None
+    puntos = [g[0] for g in grupos] + ([bg] if opaco else [])
+    ce = min(1.0, max(0.12, max((float(np.linalg.norm(u - v)) for u in puntos for v in puntos), default=0.0) / 200))   # contraste: 1 = normal
+    juntos: list = []
+    for g in grupos:
+        for j in juntos:
+            if np.linalg.norm(j[0] - g[0]) < 45 * ce:
+                t = j[1] + g[1]
+                j[2], j[1] = (j[2] * j[1] + g[2] * g[1]) / t, t
+                break
+        else:
+            juntos.append(g)
+    cand = [g for g in juntos if g[1] >= 0.12] or juntos[:1]
+    relleno = max(cand, key=lambda g: g[2] + 0.4 * g[1])
+    fino = float(np.percentile(prof, 90)) < 2.2
+    if fino and bg is not None:   # trazos de 1-3 pixeles: no hay centro que medir, el relleno es el color que mas destaca
+        relleno = max(cand, key=lambda g: float(np.linalg.norm(g[0] - bg)) * (0.5 + min(0.5, g[1])))
+    contorno, grosor = None, 0
+    for g in sorted(cand, key=lambda g: g[2]):
+        if g is relleno or fino or g[2] >= relleno[2] or np.linalg.norm(g[0] - relleno[0]) < 80 * ce:
+            continue
+        if bg is not None:   # un color a medio camino entre el fondo y la letra es solo el suavizado del borde
+            v = relleno[0] - bg
+            t = float(np.dot(g[0] - bg, v) / max(1.0, np.dot(v, v)))
+            if 0.05 < t < 0.95 and np.linalg.norm(g[0] - bg - t * v) < 40 * ce or np.linalg.norm(g[0] - bg) < 40 * ce:
+                continue
+        contorno, grosor = g[0], max(1, min(int(round(g[2] * 1.5)), int(lh * 0.1) + 1))
+        break
+    # caja de la tinta de cada linea (coordenadas de la imagen)
+    cajas = []
+    for p in bloque["polys"]:
+        a, b = max(0, int(min(q[1] for q in p)) - y0 - 2), int(max(q[1] for q in p)) - y0 + 3
+        c, e = max(0, int(min(q[0] for q in p)) - x0 - 3), int(max(q[0] for q in p)) - x0 + 4
+        t = tinta[a:b, c:e]
+        fil, col = np.nonzero(t.sum(axis=1) >= 2)[0], np.nonzero(t.any(axis=0))[0]
+        if len(fil) and len(col):
+            cajas.append((x0 + c + int(col[0]), y0 + a + int(fil[0]), x0 + c + int(col[-1]) + 1, y0 + a + int(fil[-1]) + 1))
+        else:
+            cajas.append((int(p[0][0]), int(p[0][1]), int(p[2][0]), int(p[2][1])))
+    a2 = nuevo[..., 3:].astype(np.float32)
+    rgb = np.where(a2 > 0, np.clip(nuevo[..., :3].astype(np.float32) * 255 / np.maximum(a2, 1), 0, 255), zona[..., :3])
+    cambia = quitar > 0
+    zona[cambia] = np.dstack([rgb, a2]).astype(np.uint8)[cambia]
+    tono = lambda c: tuple(int(round(float(v))) for v in c)
+    return {"color": tono(relleno[0]), "contorno": tono(contorno) if contorno is not None else None, "grosor": grosor,
+            "trazo": 2 * float(np.percentile(prof, 90)) - 2 * grosor, "cajas": cajas, "opaco": opaco}
+
+
+def _sitio_libre(np, rgba, caja, tope: int, ocupado) -> tuple[int, int]:
+    """Hasta donde se puede alargar una linea a izquierda y derecha sin salirse del boton o del panel donde esta."""
+    x0, y0, x1, y1 = caja
+    H, W = rgba.shape[:2]
+    banda = rgba[max(0, y0):min(H, y1)].astype(np.int16)
+    if banda.size == 0:
+        return x0, x1
+
+    def ir(x, paso, fin):
+        ref = banda[:, min(W - 1, max(0, x))]
+        ult = x
+        for n in range(1, tope + 1):
+            c = x + paso * n
+            if c < 0 or c >= W or any(a - 6 <= c <= b + 6 and y0 < d and y1 > q for a, q, b, d in ocupado):
+                break
+            col = banda[:, c]
+            if col[:, 3].min() < 200 or np.abs(col - ref).max(axis=1).mean() > 26:
+                break
+            ref = (ref * 3 + col) // 4
+            ult = c
+        return ult
+    margen = max(3, int((y1 - y0) * 0.35))
+    izq, der = ir(x0, -1, 0), ir(x1 - 1, 1, W)
+    return min(x0, izq + margen), max(x1, der - margen)
+
+
+def escribir_bloque(np, ImageFont, dr, texto: str, bloque: dict, estilo: dict, fuentes: tuple, rgba, ocupado, esc: int) -> None:
+    """Escribe la traduccion con el tamano, el color, el contorno y la linea de base del texto que habia ('dr' va a esc x)."""
+    cajas, orig = estilo["cajas"], bloque["lineas"]
+    g = estilo["grosor"]
+    altos = [c[3] - c[1] - 2 * g for c in cajas]
+    probar = ImageFont.truetype(fuentes[0], 100)
+
+    def alto_em(t):
+        bb = probar.getbbox(t)
+        return max(20, bb[3] - bb[1]) / 100
+    # el cuerpo que da la altura medida al texto ORIGINAL (tiene en cuenta si llevaba mayusculas o letras con rabo)
+    cuerpo = float(np.median([max(5, h) / alto_em(t) for h, t in zip(altos, orig)]))
+    cuerpo = min(cuerpo, bloque["lh"] * 1.35)
+    negrita = estilo.get("negrita")
+    fuente = fuentes[1] if fuentes[1] and (estilo["trazo"] > 0.115 * cuerpo if negrita is None else negrita) else fuentes[0]
+    x0, x1 = min(c[0] for c in cajas), max(c[2] for c in cajas)
+    if estilo["opaco"]:
+        izq = der = None
+        for c in cajas:
+            a, b = _sitio_libre(np, rgba, c, int((x1 - x0) * 0.8 + bloque["lh"] * 2), ocupado)
+            izq, der = a if izq is None else max(izq, a), b if der is None else min(der, b)
+        izq, der = min(izq, x0), max(der, x1)
+    else:
+        izq, der = x0, x1   # sin fondo: el juego puede recortar la imagen por el borde de las letras que habia
+    if bloque.get("izquierda"):
+        izq = x0
+        ancho = der - izq
+    else:   # centrado donde estaba
+        cx = (x0 + x1) / 2
+        ancho = max(x1 - x0, 2 * min(cx - izq, der - cx))
+    paso0 = (cajas[-1][3] - cajas[0][3]) / (len(cajas) - 1) if len(cajas) > 1 else 0
+    alto_total = cajas[-1][3] - cajas[0][1]
+    tam = cuerpo
+    while True:
+        f = ImageFont.truetype(fuente, max(6, int(round(tam * esc))))
+        lineas = _envolver(texto, f, (ancho - 2 * g) * esc) if len(cajas) > 1 else [texto]
+        paso = min(paso0 or tam * 1.25, tam * 1.6)
+        cabe = max(f.getlength(l) for l in lineas) <= (ancho - 2 * g) * esc * 1.01 and \
+            (len(lineas) <= len(cajas) or (len(lineas) - 1) * paso + tam * 0.8 <= alto_total * 1.05)
+        if cabe or tam <= max(6, cuerpo * 0.3):
+            break
+        tam *= 0.96
+    # linea de base del original: si llevaba letras con rabo (g, p, q...) la tinta baja mas
+    pb = ImageFont.truetype(fuente, 200)
+    rabo = max(0, pb.getbbox(orig[0], anchor="ls")[3]) / 200 * cuerpo
+    base = cajas[0][3] - g - rabo
+    arriba = -pb.getbbox("H", anchor="ls")[1] / 200
+    base -= (cuerpo - tam) * arriba / 2 if len(lineas) == 1 else 0   # letra mas pequena: centrada en la altura que habia
+    base += (len(cajas) - len(lineas)) * paso / 2 if len(cajas) > 1 and not bloque.get("izquierda") else 0
+    borde = estilo["contorno"]
     for n, l in enumerate(lineas):
-        bb = font.getbbox(l)
-        ancho = font.getlength(l)
-        x = x0 + (W - ancho) / 2 if bloque["n"] == 1 else x0
-        x = max(0, min(x, tam_img[0] - ancho))
-        capa_draw.text((x - bb[0], y + n * paso - bb[1]), l, font=font, fill=color + (255,),
-                       stroke_width=sw, stroke_fill=contorno + (255,))
-    return tam
+        w = f.getlength(l) / esc
+        x = izq + g if bloque.get("izquierda") else (x0 + x1) / 2 - w / 2
+        x = max(g, min(x, rgba.shape[1] - w - g))
+        kw = {"stroke_width": int(round(g * esc)), "stroke_fill": borde + (255,)} if borde else {}
+        dr.text((x * esc, (base + n * paso) * esc), l, font=f, fill=estilo["color"] + (255,), anchor="ls", **kw)
+
+
+def bloques_ocr(resultados, conf_min: float) -> list[dict]:
+    """Lineas del OCR -> bloques. Solo se juntan las que son un mismo parrafo: dos botones seguidos son dos textos."""
+    lineas = []
+    for box, texto, conf in resultados:
+        texto = re.sub(r"\s+", " ", (texto or "")).strip()
+        letras = sum(c.isalpha() for c in texto)
+        cjk = bool(CJK_RE.search(texto))
+        if conf < conf_min or not letras or (letras < 2 and not cjk) or letras < 0.5 * len(texto.replace(" ", "")):
+            continue
+        if not cjk and (ocr_basura(texto) or not re.search(r"[A-Za-z]{2}", texto)):
+            continue
+        dx, dy = box[1][0] - box[0][0], box[1][1] - box[0][1]
+        if abs(dy) > (0.09 + 0.17 * min(1.0, (max(q[1] for q in box) - min(q[1] for q in box)) / max(1.0, abs(dx)))) * max(1.0, abs(dx)) and abs(dy) > 4:
+            continue   # texto inclinado: es un dibujo, no un rotulo
+        xs, ys = [p[0] for p in box], [p[1] for p in box]
+        alto = max(ys) - min(ys)
+        if alto > 1.6 * (max(xs) - min(xs)) or alto < 7:
+            continue
+        lineas.append({"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys), "t": texto,
+                       "poly": [[float(p[0]), float(p[1])] for p in box], "lh": max(1.0, alto)})
+    lineas.sort(key=lambda l: l["x0"])   # 'Quit' + 'Game': el OCR parte a veces una misma linea
+    unidas: list[dict] = []
+    for l in lineas:
+        for u in unidas:
+            h = min(u["lh"], l["lh"])
+            if -0.5 * h <= l["x0"] - u["x1"] <= 0.45 * h and abs((l["y0"] + l["y1"]) - (u["y0"] + u["y1"])) < 0.5 * h and max(u["lh"], l["lh"]) < (1.4 if l["x0"] > u["x1"] else 1.8) * h:
+                u["t"] += ("" if CJK_RE.search(u["t"][-1]) and CJK_RE.search(l["t"][0]) else " ") + l["t"]
+                u["y0"], u["x1"], u["y1"] = min(u["y0"], l["y0"]), l["x1"], max(u["y1"], l["y1"])
+                u["poly"] = [[u["x0"], u["y0"]], [u["x1"], u["y0"]], [u["x1"], u["y1"]], [u["x0"], u["y1"]]]
+                break
+        else:
+            unidas.append(l)
+    lineas = sorted(unidas, key=lambda l: (l["y0"], l["x0"]))
+    bloques: list[dict] = []
+    for l in lineas:
+        for b in reversed(bloques):
+            u = b["ult"]
+            h = min(u["lh"], l["lh"])
+            hueco = l["y0"] - u["y1"]
+            if not -0.35 * h <= hueco <= 0.75 * h or abs(u["lh"] - l["lh"]) > 0.35 * h:
+                continue
+            izq = abs(u["x0"] - l["x0"]) <= 0.6 * h
+            centro = abs((u["x0"] + u["x1"]) - (l["x0"] + l["x1"])) <= 1.2 * h
+            ancho = max(b["x1"] - b["x0"], l["x1"] - l["x0"])
+            largo = 7 if CJK_RE.search(u["t"]) else 18
+            sigue = u["x1"] - u["x0"] >= 0.72 * ancho and len(u["t"]) >= largo or re.search(r"[,\u3001]$", u["t"])
+            if (izq or centro) and not re.search(r"[.!?:\u3002\uff01\uff1f]$", u["t"]) and not re.match(r"[A-Z][\w' ]{1,16}:", l["t"]) and (
+                    l["t"][:1].islower() or sigue):
+                b["x0"], b["x1"], b["y1"] = min(b["x0"], l["x0"]), max(b["x1"], l["x1"]), l["y1"]
+                b["t"] += " " + l["t"]
+                b["polys"].append(l["poly"])
+                b["lineas"].append(l["t"])
+                b["ult"] = l
+                b["izquierda"] = b["izquierda"] or (izq and not centro)
+                break
+        else:
+            bloques.append({**{k: l[k] for k in ("x0", "y0", "x1", "y1", "t", "lh")}, "polys": [l["poly"]], "lineas": [l["t"]],
+                            "ult": l, "izquierda": False})
+    for b in bloques:   # columna de rotulos que empiezan en la misma x y no estan centrados entre si: alineados a la izquierda
+        for c in bloques:
+            if c is not b and abs(b["x0"] - c["x0"]) <= 0.25 * b["lh"] and abs(b["y0"] - c["y0"]) < 6 * b["lh"] and \
+                    abs((b["x0"] + b["x1"]) - (c["x0"] + c["x1"])) > 0.8 * b["lh"]:
+                b["izquierda"] = True
+    return bloques
+
+
+def igualar_estilos(np, hechos: list) -> None:
+    """Los botones de un mismo menu llevan el mismo estilo: lo que se mide mal en uno se corrige con los demas."""
+    for b, e in hechos:
+        iguales = [f for c, f in hechos if abs(c["lh"] - b["lh"]) <= 0.35 * b["lh"]
+                   and max(abs(x - y) for x, y in zip(e["color"], f["color"])) < 40 and bool(f["contorno"]) == bool(e["contorno"])]
+        e["negrita"] = sum(f["trazo"] > 0.08 * c["lh"] for c, f in hechos if any(f is g for g in iguales)) * 2 > len(iguales)
+
+
+# ---------------------------------------------------------------------------- imagenes sueltas, cifradas de RPG Maker y de Godot
+_CAB_RPGM = bytes.fromhex("5250474d560000000003010000000000")
+
+
+def _clave_rpgm(path: Path) -> bytes | None:
+    """Clave con la que RPG Maker MV/MZ cifra las imagenes (esta a la vista en data/System.json)."""
+    for d in list(path.parents)[:8]:
+        s = d / "data" / "System.json"
+        if s.is_file():
+            try:
+                return bytes.fromhex(json.loads(s.read_text(encoding="utf-8-sig")).get("encryptionKey") or "")[:16] or None
+            except Exception:
+                return None
+    return None
+
+
+def desenvolver_imagen(datos: bytes, ext: str, clave: bytes | None = None):
+    """-> (png/webp/jpg, funcion que lo vuelve a envolver) o None. Entiende los .png_/.rpgmvp de RPG Maker y los .stex/.ctex de
+    Godot, que por dentro llevan un PNG o un WebP normal."""
+    if ext in IMG_CIFRADAS:
+        if not clave or len(clave) != 16 or len(datos) < 48:
+            return None
+        xor = lambda b: bytes(x ^ y for x, y in zip(b, clave))
+        dentro = xor(datos[16:32]) + datos[32:]
+        if dentro[:8] != b"\x89PNG\r\n\x1a\n" and dentro[:4] != b"RIFF":
+            return None
+        return dentro, lambda n: datos[:16] + xor(n[:16]) + n[16:]
+    if ext == ".stex" and datos[:4] == b"GDST" and len(datos) > 32:   # Godot 3
+        fmt, mips, tam = struct.unpack_from("<III", datos, 16)
+        if not fmt & (3 << 20) or mips != 1 or 28 + tam != len(datos) or datos[28:32] not in (b"PNG ", b"WEBP"):
+            return None
+        etiqueta = datos[28:32]
+        return datos[32:], lambda n: datos[:24] + struct.pack("<I", len(n) + 4) + etiqueta + n
+    if ext == ".ctex" and datos[:4] == b"GST2" and len(datos) > 60:   # Godot 4
+        dfmt, _, _, mips, _ = struct.unpack_from("<IHHII", datos, 36)
+        tam, = struct.unpack_from("<I", datos, 52)
+        if dfmt not in (1, 2) or mips != 0 or 56 + tam != len(datos):
+            return None
+        return datos[56:], lambda n: datos[:52] + struct.pack("<I", len(n)) + n
+    if ext in IMG_EXTS:
+        return datos, lambda n: n
+    return None
+
+
+# ---------------------------------------------------------------------------- que imagenes merece la pena mirar
+_IDIOMA_IMG_RE = re.compile(r"(?:^|[_\-. /\\])(?:jp|ja|jpn|japanese|cn|zh|chs|cht|tw|hk|chinese|zh[_-]\w+|ko|kr|korean|ru|rus|russian|"
+                            r"th|thai|fr|french|de|ger|german|it|ita|italian|pt|ptbr|portuguese|vn|es|esp|spanish)(?=$|[_\-. /\\])", re.I)
+_NO_IMG_RE = re.compile(r"logo|^(?:game|demo|main)?[ _-]?title[ _-]?(?:screen|bg|img|image|back|name)?[ _-]?\d*$|normal ?map|_nrm\b|_n$|height|rough|metal|emissi|specular|particle|noise|cursor|flare|smoke|cubemap|"
+                        r"skybox|icon[ _-]?set|made[ _-]?with|powered[ _-]?by|patreon|subscribe|discord|steam|itch|unity|splash|watermark", re.I)
+_UI_IMG_RE = re.compile(r"btn|button|menu|title|\bui\b|^ui|_ui|gui|teach|tutor|help|guide|start|continue|new_?game|load|save|option|setting|"
+                        r"exit|quit|back|label|sign|text|word|banner|panel|window|dialog|popup|notice|tip|shop|quest|gallery|config|"
+                        r"[_\-. /](?:en|eng|english)(?=$|[_\-. /])|按鈕|按钮|選單|菜单|標題|标题|底$|タイトル|メニュー|ボタン", re.I)
+_DIR_IMG_NO = {"characters", "faces", "tilesets", "sv_actors", "sv_enemies", "enemies", "battlebacks1", "battlebacks2", "animations", "effects",
+               "icon", "locales", "swiftshader", "backup"}
+_PALABRAS_UI = set("""start new game load save continue exit quit settings options option config back return menu title yes no cancel confirm close next
+previous skip auto log history gallery replay scene scenes music sound volume voice speed text window fullscreen language credits about help page
+one two three day time morning noon afternoon evening night week monday tuesday wednesday thursday friday saturday sunday work home house room
+bathroom kitchen bedroom toilet hallway backyard garden school street park shop store mall buy sell gift give item items bag inventory money gold
+price energy stress health stamina affection level quest quests task tasks status stats skill skills attack defense win lose lost victory defeat retry
+restart resume pause play stop open the and you your are for with not this that from have has can will what who how when all more less good bad love
+like girl boy sister brother mother father friend housework cook clean sleep wait talk look take use eat drink go going to of in on at is it be do my
+me we he she they was were there here just only also every ending endings unlock locked unlocked chapter part end purchase purchased successful success
+failed failure not enough prepared cleanliness dinner lunch breakfast instructions tutorial press click any key button select choose name enter
+warning error loading please expired empty full slot slots delete reset default apply accept decline ok high low normal easy hard mode""".split())
+ROTULOS_IMG = {   # rotulos de menu: siempre igual y cortos, para que quepan en el boton
+    "start the game": "Empezar partida", "start game": "Empezar partida", "start": "Empezar", "new game": "Nueva partida", "play": "Jugar",
+    "load game": "Cargar partida", "load": "Cargar", "save game": "Guardar partida", "save": "Guardar", "save data": "Partidas", "continue": "Continuar",
+    "resume": "Continuar", "cg replay": "Ver CG", "replay": "Repetir", "gallery": "Galería", "cg gallery": "Galería", "scene replay": "Ver escenas",
+    "environment settings": "Ajustes", "settings": "Ajustes", "setting": "Ajustes", "options": "Opciones", "option": "Opciones", "config": "Ajustes",
+    "exit game": "Salir", "exit": "Salir", "quit": "Salir", "quit game": "Salir", "end game": "Salir", "return": "Volver", "back": "Volver",
+    "main menu": "Menú principal", "menu": "Menú", "title": "Título", "skip": "Saltar", "auto": "Auto", "log": "Historial", "game log": "Historial",
+    "history": "Historial", "yes": "Sí", "no": "No", "cancel": "Cancelar", "confirm": "Confirmar", "close": "Cerrar", "next": "Siguiente",
+    "previous": "Anterior", "prev": "Anterior", "credits": "Créditos", "help": "Ayuda", "language": "Idioma", "restart": "Reiniciar",
+    "retry": "Reintentar", "pause": "Pausa", "delete": "Borrar", "page one": "Página 1", "page two": "Página 2", "expired": "Caducado",
+    "locked": "Bloqueado", "loading": "Cargando", "loading...": "Cargando...", "now loading": "Cargando", "game over": "Fin de la partida",
+    "victory": "Victoria", "defeat": "Derrota", "day": "Día", "time": "Hora", "money": "Dinero", "items": "Objetos", "item": "Objetos",
+    "work": "Trabajar", "purchase successful!": "¡Compra realizada!", "not purchased": "Sin comprar", "instructions": "Instrucciones",
+}
+
+
+def vocabulario_juego(ctx: Ctx) -> Counter:
+    """Palabras inglesas del propio juego (con cuanto salen): sirven para saber si lo que lee el OCR es ingles de verdad."""
+    c: Counter = Counter()
+    for k in ctx.cache:
+        if isinstance(k, str) and not CJK_RE.search(k):
+            c.update(re.findall(r"[a-z]{2,}", k.lower()))
+    for w in _PALABRAS_UI:
+        c[w] += 20
+    return Counter({w: n for w, n in c.items() if n >= 2})
+
+
+def separar_pegadas(t: str, voc) -> str:
+    """'Notprepared' -> 'Not prepared': el OCR se come espacios. Solo si todos los trozos son palabras conocidas."""
+    def partir(m):
+        w = m.group(0)
+        b = w.lower()
+        if len(b) < 6 or b in voc:
+            return w
+        mejor: list = [(0.0, [])] + [None] * len(b)
+        for i in range(1, len(b) + 1):
+            for j in range(max(0, i - 14), i):
+                p = b[j:i]
+                if mejor[j] is None or p not in voc or (len(p) == 2 and p not in _DOS_LETRAS):
+                    continue
+                n = mejor[j][0] + (1.6 if len(p) == 2 else 1.0)
+                if mejor[i] is None or n < mejor[i][0]:
+                    mejor[i] = (n, mejor[j][1] + [(j, i)])
+        fin = mejor[len(b)]
+        if not fin or not 1 < len(fin[1]) <= 6:
+            return w
+        return " ".join(w[a:c] for a, c in fin[1])
+    t = re.sub(r"[A-Za-z]+", partir, t)
+    return re.sub(r"([a-z]{2}'s)(?=[A-Z])", r"\1 ", re.sub(r"([,!?:;])(?=[A-Za-z])", r"\1 ", t))
+
+
+_DOS_LETRAS = {"to", "of", "in", "on", "at", "is", "it", "be", "do", "my", "me", "we", "he", "or", "if", "so", "up", "as", "by", "an", "am", "us", "no", "go"}
+
+
+def _aciertos(t: str, voc) -> int:
+    return sum(w in voc for w in re.findall(r"[a-z]{3,}", t.lower()))
+
+
+def _traducible_img(b: dict, voc, cjk: bool) -> bool:
+    t = b["t"]
+    if CJK_RE.search(t):
+        return cjk
+    if t.lower() in ROTULOS_IMG:
+        return ROTULOS_IMG[t.lower()].lower() != t.lower()
+    return bool(necesita_traduccion(t, FMT_NONE))
+
+
+class BuscadorImagenes:
+    """Elige las imagenes con texto en ingles sin tener que mirarlas todas a fondo. De los fotogramas de una animacion
+    (nombre + numero, mismo tamano) mira unos pocos; si ninguno lleva texto, se salta la serie."""
+
+    def __init__(self, np, cv2, Image, reader, voc, conf: float, cjk: bool, minutos: float):
+        self.np, self.cv2, self.Image, self.reader = np, cv2, Image, reader
+        self.voc, self.conf, self.cjk = voc, conf, cjk
+        self.fin = time.monotonic() + minutos * 60
+        self.miradas = 0
+        self.sin_tiempo = False
+        self.aviso = time.monotonic() + 20
+
+    @staticmethod
+    def descartada(nombre: str, ruta: str = "") -> bool:
+        return bool(TEX_PELIGROSAS_RE.search(nombre) or _NO_IMG_RE.search(nombre) or _IDIOMA_IMG_RE.search(nombre)
+                    or (ruta and _IDIOMA_IMG_RE.search(re.sub(r"\.\w{2,5}$", "", ruta))))
+
+    def elegir(self, candidatas: list[dict], cargar, guardar) -> set:
+        """candidatas: {clave, nombre, ruta, w, h}. cargar(c) -> RGBA. guardar(c, rgba) se llama con las elegidas.
+        Devuelve las claves ya vistas (las que faltan por falta de tiempo no estan)."""
+        np = self.np
+        vistas: set = set()
+        series: dict = {}
+        for c in candidatas:
+            series.setdefault((re.sub(r"\d+", "#", c["nombre"]), c["w"], c["h"]), []).append(c)
+        orden = sorted(series.values(), key=lambda g: (not _UI_IMG_RE.search(g[0]["ruta"] or g[0]["nombre"]), len(g)))
+        total = sum(map(len, orden))
+        for grupo in orden:
+            muestra = grupo
+            if len(grupo) > 12 and len({c["nombre"] for c in grupo}) > 0.5 * len(grupo):
+                paso = len(grupo) / min(12, max(6, len(grupo) // 10))
+                muestra = [grupo[int(i * paso)] for i in range(int(len(grupo) / paso))]
+            hallados = self._mirar(muestra, cargar, vistas)
+            if len(muestra) < len(grupo):
+                if hallados:
+                    ya = {id(c) for c in muestra}
+                    hallados += self._mirar([c for c in grupo if id(c) not in ya], cargar, vistas)
+                elif not self.sin_tiempo:
+                    vistas.update(c["clave"] for c in grupo)
+            # variantes con el mismo nombre (una por idioma): se traduce la que esta en ingles, no las demas
+            por_nombre: dict = {}
+            for h in hallados:
+                por_nombre.setdefault(h[0]["nombre"], []).append(h)
+            for hs in por_nombre.values():
+                en = [h for h in hs if h[2] > 0]
+                seguros = sum(h[3] for h in hs)
+                for c, rgba, n, seguro in en or hs:
+                    if n > 0 or seguro and seguros == 1 or n < 0:
+                        guardar(c, rgba)
+            if self.sin_tiempo:
+                break
+            if time.monotonic() > self.aviso:
+                self.aviso = time.monotonic() + 20
+                print(f"     ...{len(vistas)}/{total} imagenes repasadas", flush=True)
+        return vistas
+
+    def _mirar(self, lista: list, cargar, vistas: set) -> list:
+        res = []
+        for c in lista:
+            if time.monotonic() > self.fin:
+                self.sin_tiempo = True
+                break
+            try:
+                rgba = cargar(c)
+                r = self.mirar(rgba) if rgba is not None else None
+            except (KeyboardInterrupt, MemoryError):
+                raise
+            except Exception:
+                r = None
+            self.miradas += 1
+            vistas.add(c["clave"])
+            if r:
+                res.append((c, rgba, *r))
+        return res
+
+    def mirar(self, rgba):
+        """-> (palabras inglesas reconocidas, lectura muy segura) o None si no hay texto que traducir. -1 = texto japones/chino."""
+        np = self.np
+        a = rgba[..., 3]
+        if a.max() < 40:
+            return None
+        rgb = _componer(np, rgba)
+        if rgb.max() - rgb.min() < 25 or (hasattr(self.reader, "hay_texto") and not self.reader.hay_texto(rgb, self.cv2)):
+            return None
+        lect = self.reader.readtext(rgb)
+        bl = [b for b in bloques_ocr(lect, self.conf) if _traducible_img(b, self.voc, self.cjk)]
+        if not bl:
+            return None
+        if any(CJK_RE.search(b["t"]) for b in bl):
+            return -1, False
+        n = sum(_aciertos(separar_pegadas(b["t"], self.voc), self.voc) for b in bl)
+        # ilustracion a pantalla completa: hace falta algo mas que una palabra suelta (un cartel del decorado no se toca)
+        if rgba.shape[0] * rgba.shape[1] > 600_000 and a.min() > 200 and n < 3:
+            return None
+        seguro = all(q >= 0.97 for _, t, q in lect if re.search(r"[A-Za-z]{3}", t or "")) and any(len(b["t"]) >= 5 for b in bl)
+        return n, seguro
+
+
+IMG_AUTO = 1   # version de la busqueda: al subirla se vuelven a mirar las imagenes
+
+
+def _paquetes_unity(base: Path) -> list[Path]:
+    return [p for p in iter_files(base, UNITY_EXTS | {".ab", ""})
+            if es_paquete_unity(p) and not any(part.endswith(SUFIJO_UNITY) for part in p.parts)]
+
+
+def buscar_en_unity(base: Path, args, bus: BuscadorImagenes) -> list[Path]:
+    """Saca de los paquetes de Unity SOLO las texturas con texto en ingles (a <paquete>_omnibus/textures) y las apunta en el manifiesto."""
+    salida: list[Path] = []
+    UnityPy = None
+    for asset in _paquetes_unity(base):
+        out = asset.with_name(asset.name + SUFIJO_UNITY)
+        mp = out / "manifiesto.json"
+        man = {"asset": str(asset), "hecho": [], "entradas": [], "tam_origen": asset.stat().st_size}
+        if mp.exists():
+            try:
+                man = {**json.loads(mp.read_text(encoding="utf-8")), "asset": str(asset)}
+            except Exception:
+                continue
+        est = man.get("imagenes") or {}
+        if est.get("v") != IMG_AUTO:
+            est = {"v": IMG_AUTO, "completo": False, "vistas": []}
+        salida += [out / e["file"] for e in man["entradas"] if e["tipo"] == "Texture2D" and (out / e["file"]).is_file()]
+        if est["completo"] or bus.sin_tiempo:
+            continue
+        UnityPy = UnityPy or _unitypy()
+        if UnityPy is None:
+            return salida
+        env = objs = None
+        try:
+            env = UnityPy.load(str(asset))
+            if _paquete_ilegible(env):
+                raise ValueError("no se ha podido leer ningun objeto")
+            ents, ya = _Entradas(man["entradas"]), set(est["vistas"])
+            cands, objs, esqueletos = [], {}, set()
+            for o in env.objects:
+                try:
+                    t = o.type.name
+                    if t == "TextAsset":
+                        if ".atlas" in (o.peek_name() or ""):
+                            s = o.read().m_Script
+                            esqueletos.update(x[:-4] for x in re.findall(r"^(.+\.png)\s*$", s if isinstance(s, str) else "", re.M))
+                    elif t == "Texture2D":
+                        d = o.read()
+                        w, h, nombre = int(d.m_Width), int(d.m_Height), str(d.m_Name or "")
+                        cab = getattr(o.assets_file, "name", "")
+                        clave = f"{cab}|{o.path_id}"
+                        try:
+                            ruta = str(o.container or "")
+                        except Exception:
+                            ruta = ""
+                        if clave in ya or w < 48 or h < 16 or max(w, h) > 4096 or bus.descartada(nombre, ruta) or textura_peligrosa(d):
+                            continue
+                        objs[clave] = o
+                        cands.append({"clave": clave, "nombre": nombre, "ruta": ruta, "w": w, "h": h, "cab": cab, "pid": o.path_id})
+                except Exception:
+                    continue
+            cands = [c for c in cands if c["nombre"] not in esqueletos]
+            if cands:
+                print(f"  [unity] {asset.name}: buscando texto en {len(cands)} imagenes...", flush=True)
+
+            def cargar(c):
+                return bus.np.array(objs[c["clave"]].read().image.convert("RGBA"))
+
+            def guardar(c, rgba):
+                nombre = re.sub(r"[^\w.\-]+", "_", c["nombre"] or "tex")[:60]
+                ent = ents.buscar("Texture2D", c["pid"], c["cab"])
+                rel = ent["file"] if ent else ents.libre(f"textures/{c['pid']}_{nombre}.png")
+                f = out / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                bus.Image.fromarray(rgba).save(f, format="PNG")
+                huella = sha1_archivo(f)
+                if ent:
+                    ent.update(cab=c["cab"], sha1=huella, inyectado=huella)
+                else:
+                    ents.poner({"tipo": "Texture2D", "id": c["pid"], "cab": c["cab"], "file": rel, "sha1": huella, "inyectado": huella})
+                salida.append(f)
+            vistas = bus.elegir(cands, cargar, guardar) if cands else set()
+            est["completo"] = not bus.sin_tiempo
+            est["vistas"] = [] if est["completo"] else sorted(ya | vistas)
+            man["imagenes"] = est
+            out.mkdir(exist_ok=True)
+            escritura_atomica(mp, json.dumps(man, ensure_ascii=False, indent=1).encode("utf-8"))
+        except (KeyboardInterrupt, OllamaCaido):
+            raise
+        except Exception as e:   # MemoryError incluido: el texto no depende de esto
+            OMITIDOS.add(str(asset))
+            print(f"     no se han podido mirar las imagenes de {asset.name}: {type(e).__name__}: {e}")
+        finally:
+            env = objs = None
+            gc.collect()
+    return salida
+
+
+def _abrir_rgba(np, Image, datos: bytes):
+    with Image.open(io.BytesIO(datos)) as im:
+        if getattr(im, "n_frames", 1) > 1 or im.width < 48 or im.height < 16 or max(im.size) > 4096:
+            return None
+        return np.array(im.convert("RGBA"))
+
+
+def buscar_en_godot(base: Path, args, bus: BuscadorImagenes) -> list[Path]:
+    """Lo mismo con las imagenes importadas de un .pck de Godot: las que llevan ingles se dejan en <juego>.pck_godot/_texturas."""
+    salida: list[Path] = []
+    for pck in iter_files(base, {".pck"}):
+        proyecto = pck.with_name(pck.name + SUFIJO_GODOT)
+        mp = proyecto / "manifiesto.json"
+        if any(x.endswith(SUFIJO_GODOT) for x in pck.relative_to(base).parts[:-1]) or not mp.is_file():
+            continue
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            tex = man.setdefault("texturas", {})
+            salida += [proyecto / r for r in tex if (proyecto / r).is_file()]
+            est = man.get("imagenes") or {}
+            if est.get("v") != IMG_AUTO:
+                est = {"v": IMG_AUTO, "completo": False, "vistas": []}
+            if est["completo"] or bus.sin_tiempo:
+                continue
+            paq = Pck(pck)
+            ya, cands = set(est["vistas"]) | set(tex.values()), []
+            for e in paq.entradas:
+                ext = os.path.splitext(e["n"])[1].lower()
+                nombre = re.sub(r"\.(?:png|webp|jpe?g)(?:-[0-9a-f]{32}.*)?$", "", e["n"].rsplit("/", 1)[-1], flags=re.I)
+                if ext not in (".stex", ".ctex", ".png", ".webp") or e["n"] in ya or not 300 < e["tam"] < 40 << 20 or bus.descartada(nombre):
+                    continue
+                cands.append({"clave": e["n"], "nombre": nombre, "ruta": nombre, "w": 0, "h": 0, "ext": ext})
+            print(f"  [godot] {pck.name}: buscando texto en {len(cands)} imagenes...", flush=True)
+
+            def cargar(c):
+                d = desenvolver_imagen(paq.leer(c["clave"]), c["ext"])
+                return _abrir_rgba(bus.np, bus.Image, d[0]) if d else None
+
+            def guardar(c, rgba):
+                rel = f"_texturas/{hashlib.sha1(c['clave'].encode()).hexdigest()[:10]}_{re.sub(r'[^A-Za-z0-9_-]+', '_', c['nombre'])[:50]}{c['ext']}"
+                f = proyecto / rel
+                f.parent.mkdir(exist_ok=True)
+                f.write_bytes(paq.leer(c["clave"]))
+                tex[rel] = c["clave"]
+                salida.append(f)
+            vistas = bus.elegir(cands, cargar, guardar)
+            est["completo"] = not bus.sin_tiempo
+            est["vistas"] = [] if est["completo"] else sorted(set(est["vistas"]) | vistas)
+            man["imagenes"] = est
+            escritura_atomica(mp, json.dumps(man, ensure_ascii=False, indent=1).encode("utf-8"))
+        except (KeyboardInterrupt, OllamaCaido):
+            raise
+        except Exception as e:
+            OMITIDOS.add(str(pck))
+            print(f"     no se han podido mirar las imagenes de {pck.name}: {type(e).__name__}: {e}")
+    return salida
+
+
+def buscar_sueltas(base: Path, args, bus: BuscadorImagenes) -> list[Path]:
+    """Imagenes sueltas en la carpeta (RPG Maker, Ren'Py...). RPG Maker: solo menus y dibujos, no personajes ni mapas."""
+    reg_path = base / REG_IMG_AUTO
+    try:
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg = reg if reg.get("v") == IMG_AUTO else {}
+    except Exception:
+        reg = {}
+    vistas = reg.setdefault("vistas", {})   # ruta -> tamano:fecha:1 si lleva texto
+    reg["v"] = IMG_AUTO
+    cands, salida = [], []
+    for p in iter_files(base, IMG_EXTS | IMG_CIFRADAS):
+        rel = p.relative_to(base).as_posix()
+        partes = [x.lower() for x in rel.split("/")[:-1]]
+        if any(x.endswith((SUFIJO_UNITY, SUFIJO_GODOT)) or x in _DIR_IMG_NO or x.startswith("backup") for x in partes) or bus.descartada(p.stem, rel):
+            continue
+        s = p.stat()
+        marca = f"{s.st_size}:{s.st_mtime_ns}"
+        v = vistas.get(rel, "")
+        if v.startswith(marca):
+            if v.endswith(":1"):
+                salida.append(p)
+            continue
+        if s.st_size >= 300:
+            cands.append({"clave": rel, "nombre": p.stem, "ruta": rel, "w": 0, "h": 0, "p": p, "marca": marca})
+    if not cands:
+        return salida
+    print(f"  Buscando texto en {len(cands)} imagenes sueltas...", flush=True)
+    por_clave = {c["clave"]: c for c in cands}
+    claves: dict = {}
+
+    def cargar(c):
+        p = c["p"]
+        ext = p.suffix.lower()
+        if ext in IMG_CIFRADAS and p.parent not in claves:
+            claves[p.parent] = _clave_rpgm(p)
+        d = desenvolver_imagen(p.read_bytes(), ext, claves.get(p.parent))
+        return _abrir_rgba(bus.np, bus.Image, d[0]) if d else None
+    con_texto = []
+    hechas = bus.elegir(cands, cargar, lambda c, rgba: con_texto.append(c["clave"]))
+    for k in hechas:
+        vistas[k] = por_clave[k]["marca"]
+    for k in con_texto:
+        vistas[k] = por_clave[k]["marca"] + ":1"
+        salida.append(por_clave[k]["p"])
+    escritura_atomica(reg_path, json.dumps(reg, ensure_ascii=False).encode("utf-8"))
+    return salida
+
+
+def _apuntar_sueltas(base: Path, cambiadas: list) -> None:
+    """Las imagenes recien traducidas han cambiado de fecha: se apunta la nueva para no volver a mirarlas."""
+    try:
+        reg = json.loads((base / REG_IMG_AUTO).read_text(encoding="utf-8"))
+        for p, rel in cambiadas:
+            if rel in reg["vistas"]:
+                reg["vistas"][rel] = f"{p.stat().st_size}:{p.stat().st_mtime_ns}:1"
+        escritura_atomica(base / REG_IMG_AUTO, json.dumps(reg, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError, KeyError):
+        pass
 
 
 def procesar_imagen(path: Path, ctx: Ctx, reader, libs: dict, fuente: tuple, dry: bool) -> str:
     """Devuelve 'sin_texto', 'traducida' o 'fallo'."""
     np, cv2, Image, ImageDraw, ImageFont = libs["np"], libs["cv2"], libs["Image"], libs["ImageDraw"], libs["ImageFont"]
-    args = ctx.args
-    with Image.open(path) as im:
+    args, voc = ctx.args, libs.get("voc") or Counter()
+    raw = path.read_bytes()
+    ext = path.suffix.lower()
+    env = desenvolver_imagen(raw, ext, _clave_rpgm(path) if ext in IMG_CIFRADAS else None)
+    if env is None:
+        return "sin_texto"
+    dentro, envolver = env
+    with Image.open(io.BytesIO(dentro)) as im:
         formato = im.format
         if getattr(im, "n_frames", 1) > 1 or im.width < 48 or im.height < 16:
             return "sin_texto"
         im.load()
-        base_rgba = im.convert("RGBA")
         tenia_alfa = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
-    rgb = np.array(base_rgba.convert("RGB"))
-    resultados = reader.readtext(rgb)
-    bloques = [b for b in bloques_ocr(resultados, args.ocr_conf)
-               if CJK_RE.search(b["t"]) or necesita_traduccion(b["t"], FMT_NONE)]
+        rgba = np.array(im.convert("RGBA"))
+    bloques = [b for b in bloques_ocr(reader.readtext(_componer(np, rgba)), args.ocr_conf) if _traducible_img(b, voc, libs.get("cjk", True))]
     if not bloques:
         return "sin_texto"
-    textos = [b["t"] for b in bloques]
-    print(f"   {path.name}: {len(bloques)} bloques de texto -> " + " | ".join(t[:40] for t in textos[:4]))
-    pend = [(i, t) for i, t in enumerate(textos) if t not in ctx.cache]
+    for b in bloques:
+        b["src"] = separar_pegadas(b["t"], voc) if voc else b["t"]
+    textos = [b["src"] for b in bloques]
+    print(f"   {path.name}: {len(bloques)} textos -> " + " | ".join(t[:40] for t in textos[:4]))
+    fijos = {t: ROTULOS_IMG[t.lower()] for t in textos if t.lower() in ROTULOS_IMG and t not in ctx.mem.propias
+              and not any(k.lower() == t.lower() for k in ctx.mem.glos)}
+    pend = [(i, t) for i, t in enumerate(textos) if t not in ctx.cache and t not in fijos]
 
     def get_ctx(a, b):
         return [t[:CTX_CHARS] for t in textos[max(0, a - CTX_ANTES):a]], [t[:CTX_CHARS] for t in textos[b + 1:b + 1 + CTX_DESPUES]]
@@ -9378,68 +10094,75 @@ def procesar_imagen(path: Path, ctx: Ctx, reader, libs: dict, fuente: tuple, dry
         fallos = traducir_items(ctx, pend, FMT_NONE, get_ctx, path.name, extra_guia=NOTA_OCR)
         for t, m in fallos.items():
             ctx.log.append(f"{path.name}\timagen: {m}\t{t[:120]}")
-    traducidos = [(b, ctx.cache.get(b["t"])) for b in bloques]
-    traducidos = [(b, t) for b, t in traducidos if t and t != b["t"]]
-    if not traducidos:
+    hechos = []
+    for b in bloques:
+        t = fijos.get(b["src"]) or ctx.cache.get(b["src"])
+        if not t or t.strip().lower() == b["src"].strip().lower():
+            continue
+        t = " ".join(t.split())
+        if b["src"].isupper():
+            t = t.upper()
+        estilo = borrar_bloque(cv2, np, rgba, b, getattr(reader, "leer_linea", None))
+        if estilo is None:
+            ctx.log.append(f"{path.name}\timagen: no se separa la letra del dibujo, se deja como estaba\t{b['src'][:120]}")
+            continue
+        hechos.append((b, estilo, t))
+    if not hechos:
         return "fallo"
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    alpha = np.array(base_rgba.getchannel("A")) if tenia_alfa else None
-    estilos = []
-    for b, t in traducidos:
-        bgr, color, contorno, cobertura = borrar_texto(cv2, np, bgr, alpha, b)
-        estilos.append((color, contorno, fuente[1] if (fuente[1] and cobertura >= 0.40) else fuente[0]))
-    limpio = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
-    if alpha is not None:
-        limpio.putalpha(Image.fromarray(alpha))
-    capa = Image.new("RGBA", limpio.size, (0, 0, 0, 0))
+    igualar_estilos(np, [(b, e) for b, e, _ in hechos])
+    alto, ancho = rgba.shape[:2]
+    esc = 3 if alto * ancho <= 2_500_000 else 2 if alto * ancho <= 9_000_000 else 1
+    capa = Image.new("RGBA", (ancho * esc, alto * esc), (0, 0, 0, 0))
     dr = ImageDraw.Draw(capa)
-    for (b, t), (color, contorno, fnt) in zip(traducidos, estilos):
-        dibujar_texto(ImageDraw, ImageFont, dr, t, b, color, contorno, fnt, limpio.size)
-    final = Image.alpha_composite(limpio, capa)
+    for b, e, t in hechos:
+        otros = [c for x in bloques if x is not b for c in [(x["x0"], x["y0"], x["x1"], x["y1"])]]
+        escribir_bloque(np, ImageFont, dr, t, b, e, fuente, rgba, otros, esc)
+    final = Image.fromarray(rgba)
+    if esc > 1:   # se reduce con el color premultiplicado: si no, sale un borde oscuro en las letras
+        capa = capa.convert("RGBa").resize((ancho, alto), Image.Resampling.BOX).convert("RGBA")
+    final.alpha_composite(capa)
     if formato == "JPEG" or not tenia_alfa:
         final = final.convert("RGB")
-    raw = path.read_bytes()
-    hacer_backup(path, raw, args)
-    tmp = path.with_name(path.name + ".tmp")
-    kw = {"quality": 95} if formato in ("JPEG", "WEBP") else {}
-    final.save(tmp, format=formato or "PNG", **kw)
-    with Image.open(tmp) as chk:
-        chk.verify()
-    with Image.open(tmp) as chk:
-        ok = chk.size == base_rgba.size
-    if not ok:
-        tmp.unlink()
+    sal = io.BytesIO()
+    kw = {"quality": 95} if formato == "JPEG" else {"lossless": True} if formato == "WEBP" else {}
+    final.save(sal, format=formato or "PNG", **kw)
+    nuevo = envolver(sal.getvalue())
+    chk = desenvolver_imagen(nuevo, ext, _clave_rpgm(path) if ext in IMG_CIFRADAS else None)
+    if chk is None:
         return "fallo"
-    _reemplazar_archivo(tmp, path)  # con reintentos: en Windows el antivirus/OneDrive bloquea archivos a ratos
+    with Image.open(io.BytesIO(chk[0])) as im:
+        im.load()
+        if im.size != (ancho, alto):
+            return "fallo"
+    hacer_backup(path, raw, args)
+    escritura_atomica(path, nuevo)
     return "traducida"
 
 
+def hay_imagenes(base: Path, args) -> bool:
+    return bool(next(iter(iter_files(base, IMG_EXTS | IMG_CIFRADAS | {".pck"})), None) or (args.unity != "no" and _paquetes_unity(base)))
+
+
 def fase_imagenes(base: Path, args, ctx: Ctx, dry: bool) -> dict:
+    """FASE 3. Sin --imagenes busca sola las imagenes con texto en ingles; con --imagenes las mira todas."""
     stats = {"traducida": 0, "sin_texto": 0, "fallo": 0, "saltadas": 0}
-    archivos = [p for p in iter_files(base, IMG_EXTS)
-                if not args.solo or args.solo.lower() in p.name.lower()]
-    reg_path = base / REG_IMG
-    registro: dict = {}
-    if reg_path.exists():
-        try:
-            registro = json.loads(reg_path.read_text(encoding="utf-8"))
-        except Exception:
-            registro = {}
-    pendientes = []
-    for p in archivos:
-        rel = str(p.relative_to(base)).replace("\\", "/")
-        r = registro.get(rel)
-        if r and r.get("sha") == sha1_archivo(p):
-            stats["saltadas"] += 1
-        else:
-            pendientes.append((p, rel))
-    if args.max_imagenes:
-        pendientes = pendientes[: args.max_imagenes]
-    print(f"  {len(archivos)} imagenes, {len(pendientes)} por revisar ({stats['saltadas']} ya revisadas)")
-    if dry or not pendientes:
+    auto = not args.imagenes
+    if auto and dry:
+        print("  (se buscarian las imagenes con texto en ingles)")
         return stats
-    if not all(asegurar_paquete(pp, mm) for pp, mm in (("pillow", "PIL"), ("numpy", "numpy"),
-                                                       ("opencv-python", "cv2"))):
+    if auto and not hay_imagenes(base, args):
+        print("  (no hay imagenes)")
+        return stats
+    archivos = [] if auto else [p for p in iter_files(base, IMG_EXTS | IMG_CIFRADAS)
+                                if not args.solo or args.solo.lower() in p.name.lower()]
+    pcks = [] if auto else iter_files(base, {".pck"})   # con --imagenes, dentro de un .pck de Godot tambien se buscan solas
+    if dry or not (auto or archivos or pcks):
+        print(f"  {len(archivos)} imagenes")
+        return stats
+    rapid = args.ocr_motor == "rapid"
+    if not permisos_imagenes(args):
+        return stats
+    if not all(asegurar_paquete(pp, mm) for pp, mm in (("pillow", "PIL"), ("numpy", "numpy"), ("opencv-python", "cv2"))):
         return stats
     import numpy as np
     import cv2
@@ -9448,13 +10171,14 @@ def fase_imagenes(base: Path, args, ctx: Ctx, dry: bool) -> dict:
     if not fuente:
         print("  No encuentro ninguna fuente TrueType (arial.ttf / segoeui.ttf). Usa --fuente ruta.ttf")
         return stats
-    if getattr(args, "ocr_motor", "easyocr") == "rapid":
-        if not (asegurar_paquete("rapidocr", "rapidocr", "ligero, sin PyTorch")
+    if rapid:
+        if not asegurar_paquete("onnxruntime", "onnxruntime", "motor del OCR") or not (
+                asegurar_paquete("rapidocr", "rapidocr", "ligero, sin PyTorch")
                 or asegurar_paquete("rapidocr-onnxruntime", "rapidocr_onnxruntime", "ligero, sin PyTorch")):
             return stats
         try:
             reader = LectorRapid()
-            print("  OCR RapidOCR (ingles/chino) en CPU")
+            print("  OCR RapidOCR (ingles/chino/japones) en CPU")
         except Exception as e:
             print(f"  No se pudo cargar RapidOCR: {e}")
             return stats
@@ -9466,29 +10190,68 @@ def fase_imagenes(base: Path, args, ctx: Ctx, dry: bool) -> dict:
         except ImportError as e:
             print(f"  No se pudo cargar easyocr: {e}")
             return stats
-    if getattr(args, "ocr_motor", "easyocr") == "rapid" and abs(args.ocr_conf - 0.4) < 1e-9:
-        args.ocr_conf = 0.75  # RapidOCR da confianzas altas al texto real: 0.4 deja pasar demasiada basura
-        print("  Confianza minima del OCR: 0.75 (usa --ocr-conf para cambiarla)")
-    libs = {"np": np, "cv2": cv2, "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont}
+    if rapid and abs(args.ocr_conf - 0.4) < 1e-9:
+        args.ocr_conf = 0.9 if auto else 0.75   # RapidOCR da confianzas altas al texto real: 0.4 deja pasar demasiada basura
+    voc = vocabulario_juego(ctx)
+    claves = [k for k in ctx.cache if isinstance(k, str)]
+    cjk = not auto or bool(claves) and sum(bool(CJK_RE.search(k)) for k in claves) > 0.5 * len(claves)   # juego en japones o chino
+    if auto or pcks:
+        bus = BuscadorImagenes(np, cv2, Image, reader, voc, args.ocr_conf, cjk, max(1.0, args.minutos_imagenes))
+        if any(p.stat().st_size > 1 << 30 for p in iter_files(base, UNITY_EXTS)):   # paquete enorme: hace falta la RAM
+            liberar_ollama(args.url, [args.model, args.modelo_respaldo, args.modelo_revisor])
+        for buscar in (buscar_sueltas, buscar_en_unity, buscar_en_godot) if auto else (buscar_en_godot,):
+            if buscar is not buscar_en_unity or args.unity != "no":
+                archivos += buscar(base, args, bus)
+        archivos = [p for p in archivos if not args.solo or args.solo.lower() in p.name.lower()]
+        if bus.sin_tiempo:
+            stats["faltan"] = True
+            print(f"  Se ha llegado al limite de {args.minutos_imagenes:g} minutos buscando: las que faltan se miran la proxima vez "
+                  "(se cambia con --minutos-imagenes).")
+    reg_path = base / REG_IMG
+    registro: dict = {}
+    if reg_path.exists():
+        try:
+            registro = json.loads(reg_path.read_text(encoding="utf-8"))
+        except Exception:
+            registro = {}
+    pendientes = []
+    for p in archivos:
+        rel = str(p.relative_to(base)).replace("\\", "/")
+        r = registro.get(rel)
+        if r and r.get("sha") == sha1_archivo(p) and not (r.get("estado") == "fallo" and args.reintentar_todo):
+            stats["saltadas"] += 1
+        else:
+            pendientes.append((p, rel))
+    if args.max_imagenes:
+        pendientes = pendientes[: args.max_imagenes]
+    print(f"  {len(archivos)} imagenes{' con texto en ingles' if auto and not cjk else ''}, {len(pendientes)} por hacer "
+          f"({stats['saltadas']} ya revisadas)")
+    libs = {"np": np, "cv2": cv2, "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont, "voc": voc, "cjk": cjk or not auto}
     t0 = time.time()
+    cambiadas: list = []
     try:
         for n, (p, rel) in enumerate(pendientes, 1):
+            fr0 = ctx.tr.fallos_red
             try:
                 estado = procesar_imagen(p, ctx, reader, libs, fuente, dry)
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, OllamaCaido):
                 raise
             except Exception as e:
                 estado = "fallo"
                 ctx.log.append(f"{p.name}\timagen: error {e}\t")
                 print(f"   {p.name}: error {e}")
             stats[estado] += 1
-            if estado != "fallo":
-                registro[rel] = {"sha": sha1_archivo(p), "estado": estado}
+            if auto and estado == "traducida":
+                cambiadas.append((p, rel))
+            if ctx.tr.fallos_red == fr0:   # si fallo Ollama y no la imagen, se reintenta la proxima vez
+                k = 1 + (registro.get(rel) or {}).get("n", 0) if estado == "fallo" else 0
+                registro[rel] = {"sha": sha1_archivo(p) if estado != "fallo" or k >= 2 else "", "estado": estado, "n": k}
             if n % 25 == 0:
                 escritura_atomica(reg_path, json.dumps(registro).encode("utf-8"))
                 print(f"  ... {n}/{len(pendientes)} imagenes ({time.time() - t0:.0f}s)")
     finally:
         escritura_atomica(reg_path, json.dumps(registro).encode("utf-8"))
+        _apuntar_sueltas(base, cambiadas)
     return stats
 
 
@@ -9631,7 +10394,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=DEFAULT_DIR)
     ap.add_argument("--tipo", default="auto", choices=["auto", "utage", "tsvidiomas", "xunity", "renpy", "rpgmaker", "vntxt", "generico", "po", "naninovel", "naniloc", "idiomas", "godot"])
-    ap.add_argument("--imagenes", action="store_true", help="traducir tambien el texto dentro de las imagenes")
+    ap.add_argument("--imagenes", action="store_true",
+                    help="mirar TODAS las imagenes (sin esto se buscan solas las que llevan texto: menus, botones, tutoriales)")
+    ap.add_argument("--sin-imagenes", action="store_true", help="no traducir nada que sea imagen")
+    ap.add_argument("--minutos-imagenes", type=float, default=40,
+                    help="tiempo maximo buscando imagenes con texto en cada ejecucion (lo que falte sigue la proxima vez)")
     ap.add_argument("--unity", default="auto", choices=["auto", "si", "no"],
                     help="extraer paquetes Unity (auto: solo si no hay textos sueltos)")
     ap.add_argument("--gdre", default="",
@@ -9662,8 +10429,9 @@ def main() -> None:
     ap.add_argument("--hablantes", default="", help="VN .txt: lista blanca de hablantes separados por coma (ej: A,CJ,Nar)")
     ap.add_argument("--comandos-extra", default="", help="VN .txt: palabras con mayuscula inicial a ignorar, separadas por coma")
     ap.add_argument("--ocr-idiomas", default="en", help="idiomas de easyocr, p. ej. en o en,ja")
-    ap.add_argument("--ocr-motor", choices=["easyocr", "rapid"], default="easyocr",
-                    help="OCR de la fase de imagenes: easyocr (por defecto) o rapid = RapidOCR, ligero, sin PyTorch, rapido en CPU")
+    ap.add_argument("--ocr-motor", choices=["easyocr", "rapid"], default=None,
+                    help="OCR de la fase de imagenes: rapid = RapidOCR, ligero, sin PyTorch, rapido en CPU (el que se usa si no se "
+                         "indica nada) o easyocr (el que usa --imagenes si no se indica otro, y con --ocr-idiomas)")
     ap.add_argument("--ocr-conf", type=float, default=0.4, help="confianza minima del OCR (0-1)")
     ap.add_argument("--cpu", action="store_true", help="forzar OCR en CPU")
     ap.add_argument("--xunity-no-tocar", action="store_true",
@@ -9770,6 +10538,8 @@ def main() -> None:
     CONF["max_zip"] = max(0, args.max_zip_gb) << 30
     CONF["estricto"] = not args.no_estricto
 
+    if args.ocr_motor is None:   # RapidOCR de serie solo lee ingles, chino y japones
+        args.ocr_motor = "easyocr" if args.imagenes or args.ocr_idiomas.strip().lower() not in ("", "en") else "rapid"
     if args.calidad == "maxima":
         args.revisar = True
     if args.actualizar:
@@ -9857,7 +10627,8 @@ def main() -> None:
         ver_juego = ""
     anotar_version(mem, ver_juego, dry)  # despues de limpiar: si la limpieza falla, la proxima vez se detecta el cambio otra vez
 
-    if args.imagenes and not dry and not args.solo_descompilar:
+    if not (dry or args.solo_descompilar or args.sin_imagenes or args.repasar or args.preparar) and (
+            args.imagenes or hay_imagenes(base, args)):
         permisos_imagenes(args)
     print(f"=== FASE 1: extraccion de paquetes en {base} ===")
     z = extraer_zips(base, dry)
@@ -9943,9 +10714,16 @@ def main() -> None:
                 mem.guardar()
 
         stats_img = None
-        if args.imagenes and not args.repasar:
+        if not (args.repasar or args.sin_imagenes or args.preparar):
             print("\n=== FASE 3: texto en imagenes ===")
-            stats_img = fase_imagenes(base, args, ctx, dry)
+            try:
+                stats_img = fase_imagenes(base, args, ctx, dry)
+            except (KeyboardInterrupt, OllamaCaido):
+                raise
+            except Exception as e:   # un fallo con las imagenes no puede dejar el texto sin meter en el juego
+                print(f"  No se han podido traducir las imagenes: {type(e).__name__}: {e}")
+                _registrar_error(base, base, e, dry)
+                OMITIDOS.add("imagenes")
         if not dry and (u or any(p.name == "manifiesto.json" for p in base.rglob("manifiesto.json"))):
             print("\n=== FASE 4: reinyeccion en paquetes Unity / Godot ===")
             liberar_ollama(args.url, [args.model, args.modelo_respaldo, args.modelo_revisor]
@@ -10038,7 +10816,8 @@ def main() -> None:
               + (" (muy baja: casi seguro corre en CPU y no en la GPU; mira el aviso de rendimiento de arriba)" if v < 6 else ""))
     if ollama_caido:
         sys.exit(2)
-    if pendientes or restaurados or ctx.perdidos or OMITIDOS or interrumpido or (stats_img and stats_img["fallo"]):
+    if pendientes or restaurados or ctx.perdidos or OMITIDOS or interrumpido or (
+            stats_img and (stats_img["fallo"] or stats_img.get("faltan"))):
         print("Queda algo por hacer: el programa termina con el codigo de salida 3.")
         sys.exit(3)
 
