@@ -25,7 +25,7 @@ Las pruebas usan un Ollama simulado: comprueban que el programa no estropea los 
 | Godot | `.pck` | Paquetes sintéticos |
 | Unity | `.assets`, `.bundle`, `.unity3d`, `.ab`, `level0`, `mainData` | Paquetes sintéticos pequeños y la lectura de un juego de Unity 4.6 |
 | XUnity.AutoTranslator, Naninovel, Utage, `.po`, VN `.txt`, JSON | texto | Muestras sintéticas |
-| Texto en imágenes (`--imagenes`) | `.png` y otros | Imágenes sintéticas con RapidOCR. EasyOCR, sin probar |
+| Menús, botones y tutoriales que son imágenes | `.png`, `.jpg`, `.webp`, RPG Maker cifradas, texturas de Unity y Godot | Imágenes sintéticas y las de tres juegos libres, con RapidOCR. EasyOCR, sin probar |
 | `--vigilar` y `--apagar` | Windows | Sin probar |
 
 El desarrollo se ha probado en Linux con Python 3.12 y 3.13. En Windows pasan las pruebas automáticas, que usan juegos sintéticos y un modelo simulado.
@@ -47,7 +47,7 @@ Lo demás es opcional. Si falta algo que el juego necesita, el programa pregunta
 | --- | --- |
 | Ren'Py (`.rpa`, `.rpyc`) | `python -m pip install ".[renpy]"` |
 | Unity | `python -m pip install ".[unity]"` |
-| Imágenes con RapidOCR (ligero) | `python -m pip install ".[ocr]"` |
+| Imágenes con RapidOCR (el que usa de serie) | `python -m pip install ".[ocr]"` |
 | Imágenes con EasyOCR (descarga grande) | `python -m pip install ".[easyocr]"` |
 | `--vigilar` | `python -m pip install ".[vigilar]"` |
 
@@ -58,11 +58,13 @@ Los scripts compilados de Godot (`.gdc`) necesitan [GDRE Tools](https://github.c
 ```
 python traductor_omnibus.py --dir "C:\ruta\del\juego" --dry-run
 python traductor_omnibus.py --dir "C:\ruta\del\juego"
-python traductor_omnibus.py --dir "C:\ruta\del\juego" --imagenes --ocr-motor rapid
+python traductor_omnibus.py --dir "C:\ruta\del\juego" --sin-imagenes
 python traductor_omnibus.py --dir "C:\ruta\del\juego" --restaurar todo
 ```
 
-La primera orden solo mira qué hay, sin cambiar nada. La última devuelve el juego a su original.
+La primera orden solo mira qué hay, sin cambiar nada. La tercera deja las imágenes como están. La última devuelve el juego a su original.
+
+El programa busca solo los menús, botones y tutoriales que son imágenes con texto en inglés: borra el inglés y escribe el español con un color y un tamaño parecidos. La primera vez pregunta si puede instalar lo necesario para leerlas; si contestas que no, traduce lo demás y no las toca.
 
 | Opción | Para qué sirve |
 | --- | --- |
@@ -71,6 +73,9 @@ La primera orden solo mira qué hay, sin cambiar nada. La última devuelve el ju
 | `--contexto` | Descripción del juego para el modelo |
 | `--proteger` | Nombres que no se deben tocar |
 | `--memoria-fuera` | Guarda la memoria fuera de la carpeta del juego |
+| `--sin-imagenes` | No busca ni toca las imágenes |
+| `--minutos-imagenes` | Tiempo máximo para buscarlas (40 minutos); lo que falte sigue la próxima vez |
+| `--imagenes` | Repasa todas las imágenes, no solo las que parecen menús o carteles. Tarda mucho más |
 | `--actualizar` | Reaprovecha la traducción cuando sale otra versión del juego |
 
 La lista completa sale con `python traductor_omnibus.py --help`.
@@ -103,6 +108,8 @@ El programa pide una traducción fiel, también en obras de ficción para adulto
 - En los juegos de Unity con Addressables ajusta `catalog.json` y `catalog.bin`, pero no los catálogos comprimidos (`catalog.bundle`): avisa, y el juego puede rechazar los paquetes traducidos. Si no encuentra con seguridad un paquete en `catalog.bin`, no lo sustituye y termina con el código 3.
 - Si el juego trae cada texto en varios idiomas y ninguno es español, se traduce el inglés en su sitio: hay que poner el juego en inglés para ver la traducción.
 - En los juegos de Naninovel que ya traen español completa lo que falta en sus documentos: hay que elegir Spanish en los ajustes del juego para verlo.
+- En las imágenes no toca los logotipos, el texto inclinado ni las hojas de iconos. Si no puede separar la letra del dibujo, deja la imagen como estaba.
+- La letra que escribe en las imágenes no es idéntica a la original, y a veces se nota dónde estaba el texto borrado.
 - En RPG Maker no traduce los comandos de plugin (código 357) ni los scripts.
 - El control de censura usa listas de palabras: puede dejar sin traducir alguna línea correcta. La propuesta queda en `fallos.log`.
 - Si el modelo cambia de sitio las traducciones de un grupo, el programa lo detecta por la forma de las frases. En grupos muy pequeños o con frases muy parecidas puede no notarlo.
